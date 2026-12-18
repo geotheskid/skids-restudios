@@ -80,6 +80,9 @@ Also set **File → Studio Settings → Rendering → Editor Quality Level → L
 
 ## Tips for 4 GB laptops
 
+**If your apps or browser tabs suddenly close:** that's Linux's out-of-memory guard (`systemd-oomd`), not Studio. When RAM and swap pass 90% it force-closes the biggest app, often your browser (all tabs at once) or the Claude app. ReStudios runs Studio as its own app so it isn't taken down with them, and warns you at launch when memory is tight. Run `restudio status` to see what's using memory.
+
+
 * **Use Claude Code in a terminal, not the desktop app.** The desktop app is a whole browser (around 1 GB). `restudio status` shows you.
 * Keep zram swap on (`restudio doctor` checks).
 * Close browser tabs while Studio is open.

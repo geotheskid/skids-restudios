@@ -394,14 +394,60 @@ static _Noreturn void launch_detached(const char *target, const char *arg) {
     int nul = open("/dev/null", O_RDONLY);
     if (nul >= 0) { dup2(nul, 0); close(nul); }
     if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
+    // Give Studio its own systemd scope. Otherwise it belongs to whatever app
+    // started it (a terminal, the Claude app...), and when Linux's out-of-memory
+    // guard closes that app it takes Studio down too.
+    if (getenv("XDG_RUNTIME_DIR") && is_exec("/usr/bin/systemd-run")) {
+        char unit[64];
+        snprintf(unit, sizeof unit, "--unit=restudio-studio-%ld", (long)getpid());
+        char *argv[] = {"/usr/bin/systemd-run", "--user", "--scope", "--collect", "--quiet", unit,
+                        "--description=Roblox Studio (#1 Skids ReStudios)", "--",
+                        compat, "run", (char *)target, (char *)arg, NULL};
+        execv(argv[0], argv);
+    }
     char *argv[] = {compat, "run", (char *)target, (char *)arg, NULL};
     execv(compat, argv);
     _exit(127);
 }
 
 // ---------------------------------------------------------------- commands
+static long meminfo_kb(const char *key) {
+    char line[128]; long v = 0; size_t kl = strlen(key);
+    FILE *f = fopen("/proc/meminfo", "r");
+    while (f && fgets(line, sizeof line, f)) if (!strncmp(line, key, kl)) { v = atol(line + kl); break; }
+    if (f) fclose(f);
+    return v;
+}
+
+static int proc_named(const char *prefix) {
+    DIR *d = opendir("/proc");
+    struct dirent *e; int found = 0;
+    while (d && !found && (e = readdir(d))) {
+        if (!isdigit((unsigned char)e->d_name[0])) continue;
+        char p[64], comm[64] = {0};
+        snprintf(p, sizeof p, "/proc/%s/comm", e->d_name);
+        FILE *f = fopen(p, "r");
+        if (!f) continue;
+        if (fgets(comm, sizeof comm, f) && !strncmp(comm, prefix, strlen(prefix))) found = 1;
+        fclose(f);
+    }
+    if (d) closedir(d);
+    return found;
+}
+
+// Studio needs roughly 1.2 GB (RAM + swap). Warn when that won't fit, because
+// then Linux's out-of-memory guard starts force-closing whole apps.
+static void memory_preflight(void) {
+    long free_mb = (meminfo_kb("MemAvailable:") + meminfo_kb("SwapFree:")) / 1024;
+    if (free_mb >= 1500) return;
+    warn("Only %ld MB of memory left (RAM + swap). Studio needs about 1200 MB.", free_mb);
+    if (proc_named("chrome") || proc_named("firefox")) warn("Close your web browser, or Linux will force-close it (that's what closes all your tabs).");
+    if (proc_named("claude-desktop") || proc_named("claude-deskto")) warn("The Claude desktop app uses ~1 GB. Claude Code in a terminal does the same MCP work with far less.");
+}
+
 static int cmd_studio(const char *uri) {
     need_compat();
+    memory_preflight();
     if (studio_running()) { warn("Studio is already open."); if (!uri) return 0; }
     Config c; load_config(&c);
     char exe[P];
