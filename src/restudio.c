@@ -38,25 +38,45 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "1.0.0"
+#include "icon_svg.h"
+
+#define VERSION "2.0.0"
+#define APP_NAME "#1 Skids ReStudios"
+#define APP_ID "skids-restudios"
 #define P PATH_MAX
 #define RELEASE_BASE "https://setup.tuxblox.net/client"
 #define ROBLOX_CDN "https://setup.rbxcdn.com/"
 
 static char g_root[P], g_conf_dir[P], g_self[P];
-static int g_color;
+static int g_color, g_notify;
+
+static int cmd_integrate(int remove);
 
 // ---------------------------------------------------------------- output
-static void say(const char *mark, const char *color, const char *fmt, va_list ap) {
-    if (g_color) fprintf(stderr, "%s%s\033[0m ", color, mark);
-    else fprintf(stderr, "%s ", mark);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
+// In a terminal, messages go to the terminal. Started from the app menu there
+// is no terminal, so the important ones become desktop notifications.
+static void notify(const char *urgency, const char *body) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        int nul = open("/dev/null", O_WRONLY);
+        if (nul >= 0) { dup2(nul, 1); dup2(nul, 2); }
+        execl("/usr/bin/notify-send", "notify-send", "-a", APP_NAME, "-i", APP_ID, "-u", urgency,
+              APP_NAME, body, (char *)NULL);
+        _exit(127);
+    }
+    if (pid > 0) waitpid(pid, NULL, 0);
 }
-static void ok(const char *fmt, ...) { va_list ap; va_start(ap, fmt); say("✔", "\033[32m", fmt, ap); va_end(ap); }
-static void warn(const char *fmt, ...) { va_list ap; va_start(ap, fmt); say("!", "\033[33m", fmt, ap); va_end(ap); }
-static void info(const char *fmt, ...) { va_list ap; va_start(ap, fmt); say("·", "\033[36m", fmt, ap); va_end(ap); }
-static _Noreturn void die(const char *fmt, ...) { va_list ap; va_start(ap, fmt); say("✘", "\033[31m", fmt, ap); va_end(ap); exit(1); }
+static void say(const char *mark, const char *color, const char *urgency, const char *fmt, va_list ap) {
+    char msg[1024];
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    if (g_color) fprintf(stderr, "%s%s\033[0m %s\n", color, mark, msg);
+    else fprintf(stderr, "%s %s\n", mark, msg);
+    if (g_notify && urgency) notify(urgency, msg);
+}
+static void ok(const char *fmt, ...) { va_list ap; va_start(ap, fmt); say("✔", "\033[32m", "low", fmt, ap); va_end(ap); }
+static void warn(const char *fmt, ...) { va_list ap; va_start(ap, fmt); say("!", "\033[33m", "normal", fmt, ap); va_end(ap); }
+static void info(const char *fmt, ...) { va_list ap; va_start(ap, fmt); say("·", "\033[36m", NULL, fmt, ap); va_end(ap); }
+static _Noreturn void die(const char *fmt, ...) { va_list ap; va_start(ap, fmt); say("✘", "\033[31m", "critical", fmt, ap); va_end(ap); exit(1); }
 
 // ---------------------------------------------------------------- helpers
 static int exists(const char *p) { struct stat st; return stat(p, &st) == 0; }
@@ -151,7 +171,7 @@ static const char *json_str(const char *text, const char *key, char *out, size_t
 // ---------------------------------------------------------------- config
 typedef struct {
     char profile[32];
-    int fps_cap, vsync, parallel_shaders, webview_gpu, quiet_logs;
+    int fps_cap, vsync, parallel_shaders, webview_gpu, quiet_logs, gamemode, priority, protect_studio;
 } Config;
 
 static const char *k_potato_flags =
@@ -187,6 +207,9 @@ static const char *k_default_conf =
     "# parallel_shaders = 0    # 1 = compile shaders on every core (faster first load, more lag)\n"
     "# webview_gpu = 0         # 1 = web panels (Toolbox, start page) use the GPU\n"
     "# quiet_logs = 1          # 1 = the compatibility layer writes almost no logs\n"
+    "# priority = 1            # 1 = Studio gets more CPU and disk time than other apps\n"
+    "# gamemode = 1            # 1 = use Feral GameMode when it's installed\n"
+    "# protect_studio = 1      # 1 = when memory runs out, Linux closes other apps before Studio\n"
     "#\n"
     "# Your own FastFlags: create flags.json next to this file, e.g.\n"
     "#   { \"DFIntTaskSchedulerTargetFps\": \"60\" }\n"
@@ -196,7 +219,7 @@ static void apply_profile(Config *c) {
     if (!strcmp(c->profile, "low")) { c->fps_cap = 45; c->vsync = 1; c->parallel_shaders = 0; c->webview_gpu = 1; }
     else if (!strcmp(c->profile, "normal")) { c->fps_cap = 0; c->vsync = 1; c->parallel_shaders = 1; c->webview_gpu = 1; }
     else { snprintf(c->profile, sizeof c->profile, "potato"); c->fps_cap = 30; c->vsync = 1; c->parallel_shaders = 0; c->webview_gpu = 0; }
-    c->quiet_logs = 1;
+    c->quiet_logs = 1; c->gamemode = 1; c->priority = 1; c->protect_studio = 1;
 }
 
 static void load_config(Config *c) {
@@ -224,6 +247,9 @@ static void load_config(Config *c) {
             else if (!strcmp(k, "parallel_shaders")) c->parallel_shaders = n;
             else if (!strcmp(k, "webview_gpu")) c->webview_gpu = n;
             else if (!strcmp(k, "quiet_logs")) c->quiet_logs = n;
+            else if (!strcmp(k, "gamemode")) c->gamemode = n;
+            else if (!strcmp(k, "priority")) c->priority = n;
+            else if (!strcmp(k, "protect_studio")) c->protect_studio = n;
         }
     }
     if (f) fclose(f);
@@ -355,7 +381,10 @@ static void ensure_self_update(void) {
 
 // Under the layer a Windows program's process name is not its .exe name
 // (Studio shows up as "Main"), so match on the command line instead.
-static int cmdline_has(const char *pid, const char *needle) {
+static int cmdline_has(const char *pid, const char *exe) {
+    // True when the process's own program (argv[0]) is `exe`, e.g.
+    // C:\...\RobloxStudioBeta.exe. Only argv[0] counts, so a terminal running
+    // "grep RobloxStudioBeta.exe" is not mistaken for Studio.
     char p[64], buf[4096];
     snprintf(p, sizeof p, "/proc/%s/cmdline", pid);
     int fd = open(p, O_RDONLY);
@@ -363,9 +392,16 @@ static int cmdline_has(const char *pid, const char *needle) {
     ssize_t n = read(fd, buf, sizeof buf - 1);
     close(fd);
     if (n <= 0) return 0;
-    for (ssize_t i = 0; i < n; i++) if (!buf[i]) buf[i] = ' ';
     buf[n] = 0;
-    return strcasestr(buf, needle) != NULL;
+    // Wine may pack a program's whole command line into argv[0]
+    // ("C:\\...\\RobloxStudioBeta.exe -startEvent ..."), so accept the name
+    // followed by the end, a space or a quote, and preceded by a path separator.
+    size_t el = strlen(exe);
+    for (const char *at = strcasestr(buf, exe); at; at = strcasestr(at + 1, exe)) {
+        char before = at == buf ? '/' : at[-1], after = at[el];
+        if ((before == '\\' || before == '/') && (after == 0 || after == ' ' || after == '"')) return 1;
+    }
+    return 0;
 }
 
 static int studio_running(void) {
@@ -381,7 +417,39 @@ static int studio_running(void) {
 }
 
 // Detaches and replaces this process with the compatibility layer.
-static _Noreturn void launch_detached(const char *target, const char *arg) {
+// Studio runs in its own systemd scope named restudio-studio-<pid>. The scope
+// is kept after it fails, so the next launch can tell whether Linux's
+// out-of-memory guard closed Studio, say so, and clear it.
+static void check_last_exit(void) {
+    if (!is_exec("/usr/bin/systemctl")) return;
+    char list[P];
+    path_of(list, "cache/failed-units.txt");
+    char *argv[] = {"systemctl", "--user", "list-units", "--all", "--plain", "--no-legend",
+                    "--state=failed", "restudio-studio-*", NULL};
+    if (run(argv, list)) return;
+    char *text = read_file(list, NULL);
+    if (!text) return;
+    int oom = 0, other = 0;
+    for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
+        char unit[128];
+        if (sscanf(line, "%127s", unit) != 1 || strncmp(unit, "restudio-studio-", 16)) continue;
+        char res[P];
+        path_of(res, "cache/unit-result.txt");
+        char *show[] = {"systemctl", "--user", "show", "-p", "Result", "--value", unit, NULL};
+        run(show, res);
+        char *r = read_file(res, NULL);
+        if (r && !strncmp(r, "oom-kill", 8)) oom++; else other++;
+        free(r);
+        char *reset[] = {"systemctl", "--user", "reset-failed", unit, NULL};
+        run(reset, "/dev/null");
+    }
+    free(text);
+    if (oom) warn("Last time, Linux closed Studio because memory ran out. Close your browser or the Claude app while you use Studio, and run 'restudio tune-system' once.");
+    else if (other) warn("Last time, Studio closed unexpectedly. Logs: %s/logs", g_root);
+}
+
+// Detaches and replaces this process with the compatibility layer.
+static _Noreturn void launch_detached(const Config *c, const char *target, const char *arg) {
     char compat[P], log[P], logdir[P];
     compat_main(compat);
     path_of(logdir, "logs"); mkdir_p(logdir);
@@ -394,19 +462,34 @@ static _Noreturn void launch_detached(const char *target, const char *arg) {
     int nul = open("/dev/null", O_RDONLY);
     if (nul >= 0) { dup2(nul, 0); close(nul); }
     if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
-    // Give Studio its own systemd scope. Otherwise it belongs to whatever app
-    // started it (a terminal, the Claude app...), and when Linux's out-of-memory
-    // guard closes that app it takes Studio down too.
-    if (getenv("XDG_RUNTIME_DIR") && is_exec("/usr/bin/systemd-run")) {
-        char unit[64];
+
+    char *argv[40];
+    int n = 0;
+    char unit[64], cpu[32], io[32];
+    // Its own scope: when Linux's out-of-memory guard closes another app (a
+    // browser, the Claude app), Studio is not taken down with it. Higher CPU and
+    // disk weight keep Studio smooth when other apps are busy at the same time.
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt && rt[0] == '/' && is_exec("/usr/bin/systemd-run")) {
         snprintf(unit, sizeof unit, "--unit=restudio-studio-%ld", (long)getpid());
-        char *argv[] = {"/usr/bin/systemd-run", "--user", "--scope", "--collect", "--quiet", unit,
-                        "--description=Roblox Studio (#1 Skids ReStudios)", "--",
-                        compat, "run", (char *)target, (char *)arg, NULL};
-        execv(argv[0], argv);
+        snprintf(cpu, sizeof cpu, "CPUWeight=%d", c->priority ? 400 : 100);
+        snprintf(io, sizeof io, "IOWeight=%d", c->priority ? 400 : 100);
+        char *pre[] = {"/usr/bin/systemd-run", "--user", "--scope", "--quiet", unit,
+                       "--description=Roblox Studio (" APP_NAME ")", "-p", cpu, "-p", io};
+        for (size_t i = 0; i < sizeof pre / sizeof *pre; i++) argv[n++] = pre[i];
+        // systemd-oomd picks the app using the most swap. "avoid" makes it close
+        // other apps first and Studio only as a last resort.
+        if (c->protect_studio) { argv[n++] = "-p"; argv[n++] = "ManagedOOMPreference=avoid"; }
+        argv[n++] = "--";
     }
-    char *argv[] = {compat, "run", (char *)target, (char *)arg, NULL};
-    execv(compat, argv);
+    // Feral GameMode, when installed: performance CPU governor and I/O priority while Studio runs.
+    if (c->gamemode && is_exec("/usr/bin/gamemoderun")) argv[n++] = "/usr/bin/gamemoderun";
+    argv[n++] = compat; argv[n++] = "run"; argv[n++] = (char *)target;
+    if (arg) argv[n++] = (char *)arg;
+    argv[n] = NULL;
+    execv(argv[0], argv);
+    char *plain[] = {compat, "run", (char *)target, (char *)arg, NULL};
+    execv(compat, plain);
     _exit(127);
 }
 
@@ -447,6 +530,7 @@ static void memory_preflight(void) {
 
 static int cmd_studio(const char *uri) {
     need_compat();
+    check_last_exit();
     memory_preflight();
     if (studio_running()) { warn("Studio is already open."); if (!uri) return 0; }
     Config c; load_config(&c);
@@ -468,7 +552,7 @@ static int cmd_studio(const char *uri) {
         if (run(cp, NULL)) die("Could not stage the installer.");
         set_launch_env(&c);
         ok("Installing Roblox Studio (first time only, a few minutes on a slow laptop). It opens by itself when done.");
-        launch_detached(staged, NULL);
+        launch_detached(&c, staged, NULL);
     }
     int n = write_fastflags();
     ensure_self_update();
@@ -476,7 +560,7 @@ static int cmd_studio(const char *uri) {
     char cap[16];
     if (c.fps_cap > 0) snprintf(cap, sizeof cap, "%d", c.fps_cap); else snprintf(cap, sizeof cap, "off");
     ok("Starting Roblox Studio · profile %s · fps cap %s · %d version(s) flagged", c.profile, cap, n);
-    launch_detached(exe, uri);
+    launch_detached(&c, exe, uri);
 }
 
 static int cmd_open(const char *file) {
@@ -545,8 +629,7 @@ static int cmd_install(int force_download) {
         char *cpa[] = {"cp", "-a", src, compat_dir, NULL};
         if (run(cpal, NULL) && run(cpa, NULL)) die("Copy failed.");
         ok("Installed to %s", g_root);
-        info("Next: restudio studio");
-        return 0;
+        return cmd_integrate(0);
     }
 
     char version[64], rel[256], sha[80], url[512], arc[P], marker[P];
@@ -586,7 +669,7 @@ static int cmd_install(int force_download) {
     write_file(mk, vline);
     unlink(arc);
     ok("Compatibility layer %s installed.", version);
-    info("Next: restudio studio");
+    if (!force_download) return cmd_integrate(0);
     return 0;
 }
 
@@ -658,6 +741,54 @@ static void pump_lines(Buf *b, int out_fd, int from_client) {
     memmove(b->b, start, rest); b->n = rest;
 }
 
+static volatile pid_t g_mcp_group;
+
+// Closes this gateway's Studio MCP server. Wine starts each Windows program in
+// a session of its own, so a process-group kill can't reach StudioMCP.exe;
+// instead every process started here carries RESTUDIO_MCP_GATEWAY=<our pid>
+// in its environment, and exactly those are closed. Studio and the shared
+// wineserver were started elsewhere and never carry the tag.
+static int signal_tagged(int sig) {
+    char tag[64];
+    int len = snprintf(tag, sizeof tag, "RESTUDIO_MCP_GATEWAY=%ld", (long)getpid());
+    int found = 0;
+    DIR *d = opendir("/proc");
+    struct dirent *e;
+    static char env[65536];
+    while (d && (e = readdir(d))) {
+        if (!isdigit((unsigned char)e->d_name[0])) continue;
+        pid_t p = (pid_t)atol(e->d_name);
+        if (p == getpid()) continue;
+        char path[64];
+        snprintf(path, sizeof path, "/proc/%s/environ", e->d_name);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, env, sizeof env - 1);
+        close(fd);
+        for (ssize_t i = 0; n > len && i + len <= n; i += strlen(env + i) + 1)
+            if (!memcmp(env + i, tag, len) && (env[i + len] == 0)) { kill(p, sig); found++; break; }
+    }
+    if (d) closedir(d);
+    return found;
+}
+
+static void stop_mcp_group(pid_t pid) {
+    int st;
+    signal_tagged(SIGTERM);
+    for (int i = 0; i < 20; i++) {
+        waitpid(pid, &st, WNOHANG);
+        if (!signal_tagged(0)) return;
+        usleep(100000);
+    }
+    signal_tagged(SIGKILL);
+    waitpid(pid, &st, WNOHANG);
+}
+
+static void on_mcp_signal(int sig) {
+    signal_tagged(SIGTERM);
+    _exit(128 + sig);
+}
+
 static int cmd_mcp(int argc, char **argv) {
     need_compat();
     char exe[P];
@@ -666,6 +797,8 @@ static int cmd_mcp(int argc, char **argv) {
     Config c; load_config(&c);
     set_launch_env(&c);
     setenv("TUXBLOX_LOG", "-1", 1); // stdout is the protocol: keep the layer silent
+    char tagv[32]; snprintf(tagv, sizeof tagv, "%ld", (long)getpid());
+    setenv("RESTUDIO_MCP_GATEWAY", tagv, 1);
     signal(SIGPIPE, SIG_IGN);
 
     int to_child[2], from_child[2];
@@ -676,22 +809,30 @@ static int cmd_mcp(int argc, char **argv) {
         dup2(to_child[0], 0); dup2(from_child[1], 1);
         close(to_child[0]); close(to_child[1]); close(from_child[0]); close(from_child[1]);
         char compat[P]; compat_main(compat);
-        char **args = calloc(argc + 4, sizeof *args);
+        char **args = calloc(argc + 5, sizeof *args);
         int i = 0;
-        args[i++] = compat; args[i++] = "run"; args[i++] = exe;
+        // --immediate: start beside a running Studio without waiting for the
+        // shared prefix to drain (what TuxBlox's own gateway does).
+        args[i++] = compat; args[i++] = "run"; args[i++] = "--immediate"; args[i++] = exe;
         for (int a = 0; a < argc; a++) args[i++] = argv[a];
         execv(compat, args);
         _exit(127);
     }
+    g_mcp_group = pid;
+    signal(SIGTERM, on_mcp_signal); signal(SIGINT, on_mcp_signal); signal(SIGHUP, on_mcp_signal);
     close(to_child[0]); close(from_child[1]);
     int child_in = to_child[1], child_out = from_child[0];
     Buf cb = {0}, sb = {0};
     char tmp[65536];
     struct pollfd fds[2] = {{0, POLLIN, 0}, {child_out, POLLIN, 0}};
     int stdin_open = 1;
+    long waited_ms = 0;
     for (;;) {
         fds[0].fd = stdin_open ? 0 : -1;
-        if (poll(fds, 2, -1) < 0) { if (errno == EINTR) continue; break; }
+        // Once the client has gone, give the server 3 s to finish, then close it.
+        int pr = poll(fds, 2, stdin_open ? -1 : 250);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) { if ((waited_ms += 250) >= 3000) break; continue; }
         if (stdin_open && (fds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
             ssize_t r = read(0, tmp, sizeof tmp);
             if (r <= 0) {
@@ -706,9 +847,7 @@ static int cmd_mcp(int argc, char **argv) {
         }
     }
     if (stdin_open) close(child_in);
-    int st = 0;
-    for (int i = 0; i < 50 && waitpid(pid, &st, WNOHANG) == 0; i++) usleep(100000);
-    if (waitpid(pid, &st, WNOHANG) == 0) { kill(pid, SIGTERM); waitpid(pid, &st, 0); }
+    stop_mcp_group(pid);
     return 0;
 }
 
@@ -738,9 +877,30 @@ static int cmd_mcp_setup(void) {
         return 1;
     }
     ok("Claude Code is connected to Roblox Studio (server name: roblox-studio).");
-    printf("\nOne-time step inside Studio: Assistant → … → Manage MCP Servers →\n"
-           "turn on \"Enable Studio as MCP server\". Keep Studio open with a place loaded.\n"
-           "Then restart Claude Code. Other MCP clients: command \"%s\", args [\"mcp\"].\n", g_self);
+    // Turn on Studio's own "Enable Studio as MCP server" switch. It lives in
+    // AssistantSettings/<userId>.json, which Studio rewrites while it runs, so
+    // this is only done when Studio is closed.
+    int switched = 0;
+    char user[P];
+    if (!studio_running() && prefix_user_dir(user) == 0) {
+        static const char *py =
+            "import glob,json,os,sys\n"
+            "n=0\n"
+            "for p in glob.glob(os.path.join(sys.argv[1],'AppData/Local/Roblox/AssistantSettings/*.json')):\n"
+            "  try: d=json.load(open(p))\n"
+            "  except Exception: continue\n"
+            "  if (d.get('mcp-server') or {}).get('enabled') is True: n+=1; continue\n"
+            "  d.setdefault('mcp-server',{})['enabled']=True\n"
+            "  t=p+'.tmp'; json.dump(d,open(t,'w')); os.replace(t,p); n+=1\n"
+            "sys.exit(0 if n else 3)\n";
+        char *argv[] = {"python3", "-I", "-c", (char *)py, user, NULL};
+        switched = run(argv, NULL) == 0;
+    }
+    if (switched) ok("Turned on \"Enable Studio as MCP server\" in Studio.");
+    else printf("\nOne-time step inside Studio: Assistant → … → Manage MCP Servers →\n"
+                "turn on \"Enable Studio as MCP server\" (or close Studio and run this again).\n");
+    printf("Open a place and keep Studio open while Claude works, then restart Claude Code.\n"
+           "Other MCP clients: command \"%s\", args [\"mcp\"].\n", g_self);
     return 0;
 }
 
@@ -756,7 +916,7 @@ static long rss_kb(const char *pid) {
     return kb;
 }
 
-static int cmd_status(void) {
+static int cmd_status(int as_notify) {
     long studio = 0, web = 0, mcp = 0, layer = 0, claude = 0;
     DIR *d = opendir("/proc");
     struct dirent *e;
@@ -777,13 +937,6 @@ static int cmd_status(void) {
         else if (!strncmp(comm, "claude", 6)) claude += kb;
     }
     if (d) closedir(d);
-    printf("Memory in use (RAM + swap):\n");
-    printf("  Roblox Studio        %6ld MB\n", studio / 1024);
-    printf("  Studio web panels    %6ld MB\n", web / 1024);
-    printf("  Studio MCP server    %6ld MB\n", mcp / 1024);
-    printf("  Layer helpers        %6ld MB\n", layer / 1024);
-    printf("  Claude               %6ld MB\n", claude / 1024);
-    printf("  restudio itself           0 MB  (it exits after launching)\n");
     FILE *m = fopen("/proc/meminfo", "r");
     long total = 0, avail = 0, stot = 0, sfree = 0; char line[128];
     while (m && fgets(line, sizeof line, m)) {
@@ -793,9 +946,22 @@ static int cmd_status(void) {
         if (!strncmp(line, "SwapFree:", 9)) sfree = atol(line + 9);
     }
     if (m) fclose(m);
-    printf("  System: %ld MB free of %ld MB · swap %ld of %ld MB used\n", avail / 1024, total / 1024,
-           (stot - sfree) / 1024, stot / 1024);
-    if (stot && sfree * 10 < stot) printf("  ! Swap is almost full: close the Claude desktop app or browser tabs to avoid freezes.\n");
+    char out[1024];
+    int n = snprintf(out, sizeof out,
+        "Memory in use (RAM + swap):\n"
+        "  Roblox Studio        %6ld MB\n"
+        "  Studio web panels    %6ld MB\n"
+        "  Studio MCP server    %6ld MB\n"
+        "  Layer helpers        %6ld MB\n"
+        "  Claude               %6ld MB\n"
+        "  restudio itself           0 MB  (it exits after launching)\n"
+        "  System: %ld MB free of %ld MB · swap %ld of %ld MB used\n",
+        studio / 1024, web / 1024, mcp / 1024, layer / 1024, claude / 1024,
+        avail / 1024, total / 1024, (stot - sfree) / 1024, stot / 1024);
+    if (stot && sfree * 10 < stot && n > 0 && (size_t)n < sizeof out)
+        snprintf(out + n, sizeof out - n, "  ! Swap is almost full: Linux will soon close an app. Close your browser or the Claude app.\n");
+    if (as_notify) notify(stot && sfree * 10 < stot ? "critical" : "low", out);
+    else fputs(out, stdout);
     return 0;
 }
 
@@ -822,10 +988,18 @@ static int cmd_doctor(void) {
     int zram = 0; char *sw = read_file("/proc/swaps", NULL);
     if (sw) { zram = strstr(sw, "zram") != NULL; free(sw); }
     if (zram) ok("zram swap on"); else warn("No zram swap: strongly recommended on 4 GB RAM");
+    sw = read_file("/proc/swaps", NULL);
+    if (sw && strstr(sw, "/swap/swapfile")) ok("Overflow swap file on (apps won't be force-closed as early)");
+    else warn("No overflow swap: run 'restudio tune-system' once so Linux stops closing apps when memory runs out");
+    free(sw);
+    if (is_exec("/usr/bin/gamemoderun")) ok("GameMode installed (used while Studio runs)");
+    else info("Optional: install 'gamemode' for a faster CPU while Studio runs");
+    char de[P]; snprintf(de, sizeof de, "%s/.local/share/applications/" APP_ID ".desktop", getenv("HOME"));
+    if (exists(de)) ok("Installed as an app"); else warn("Not in your app menu yet: run 'restudio integrate'");
     char *z[] = {"sh", "-c", "command -v zstd >/dev/null && command -v curl >/dev/null", NULL};
     if (run(z, NULL) == 0) ok("curl and zstd found"); else warn("Install curl and zstd");
-    printf("Profile %s · fps cap %d · vsync %d · parallel shaders %d · web panel GPU %d\n",
-           c.profile, c.fps_cap, c.vsync, c.parallel_shaders, c.webview_gpu);
+    printf("Profile %s · fps cap %d · vsync %d · parallel shaders %d · web panel GPU %d · priority %d · gamemode %d\n",
+           c.profile, c.fps_cap, c.vsync, c.parallel_shaders, c.webview_gpu, c.priority, c.gamemode);
     printf("Data: %s\nSettings: %s/config\n", g_root, g_conf_dir);
     return 0;
 }
@@ -854,34 +1028,162 @@ static int cmd_profile(const char *name) {
     return 0;
 }
 
-static int cmd_desktop(void) {
+// ---------------------------------------------------------------- desktop app
+static const char *k_mime_types[] = {
+    "x-scheme-handler/roblox-studio", "x-scheme-handler/roblox-studio-auth",
+    "application/x-roblox-place", "application/x-roblox-place+xml", "application/x-roblox-model", NULL};
+
+static const char *k_mime_xml =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    "<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n"
+    "  <mime-type type=\"application/x-roblox-place\">\n"
+    "    <comment>Roblox place</comment><glob pattern=\"*.rbxl\"/>\n"
+    "    <icon name=\"" APP_ID "\"/>\n"
+    "  </mime-type>\n"
+    "  <mime-type type=\"application/x-roblox-place+xml\">\n"
+    "    <comment>Roblox place (XML)</comment><glob pattern=\"*.rbxlx\"/>\n"
+    "    <icon name=\"" APP_ID "\"/>\n"
+    "  </mime-type>\n"
+    "  <mime-type type=\"application/x-roblox-model\">\n"
+    "    <comment>Roblox model</comment><glob pattern=\"*.rbxm\"/><glob pattern=\"*.rbxmx\"/>\n"
+    "    <icon name=\"" APP_ID "\"/>\n"
+    "  </mime-type>\n"
+    "</mime-info>\n";
+
+static void quiet_run(char *const argv[]) { if (is_exec(argv[0]) || argv[0][0] != '/') run(argv, "/dev/null"); }
+
+// Installs ReStudios as a desktop app: logo, menu entry with actions, and the
+// handlers for Roblox sign-in links, "Edit in Studio" links and place files.
+static int cmd_integrate(int remove) {
     const char *home = getenv("HOME");
-    char dir[P], file[P], text[P * 2];
-    snprintf(dir, sizeof dir, "%s/.local/share/applications", home);
-    mkdir_p(dir);
-    snprintf(file, sizeof file, "%s/skids-restudios.desktop", dir);
-    snprintf(text, sizeof text,
-             "[Desktop Entry]\nType=Application\nName=#1 Skids ReStudios\n"
-             "Comment=Roblox Studio on Linux, super light\nExec=\"%s\" studio\n"
-             "Icon=applications-games\nTerminal=false\nCategories=Development;Game;\n", g_self);
-    if (write_file(file, text)) die("Couldn't write %s", file);
-    ok("Added \"#1 Skids ReStudios\" to your app menu.");
+    const char *xdg = getenv("XDG_DATA_HOME");
+    char data[P], apps[P], icons[P], mime[P], file[P];
+    if (xdg && xdg[0] == '/') snprintf(data, sizeof data, "%s", xdg);
+    else snprintf(data, sizeof data, "%s/.local/share", home);
+    snprintf(apps, sizeof apps, "%s/applications", data);
+    snprintf(icons, sizeof icons, "%s/icons/hicolor/scalable/apps", data);
+    snprintf(mime, sizeof mime, "%s/mime/packages", data);
+    char desktop[P], svg[P], xml[P];
+    snprintf(desktop, sizeof desktop, "%s/" APP_ID ".desktop", apps);
+    snprintf(svg, sizeof svg, "%s/" APP_ID ".svg", icons);
+    snprintf(xml, sizeof xml, "%s/" APP_ID ".xml", mime);
+
+    if (remove) {
+        unlink(desktop); unlink(svg); unlink(xml);
+        ok("Removed " APP_NAME " from your apps. Your Studio and settings are kept.");
+    } else {
+        mkdir_p(apps); mkdir_p(icons); mkdir_p(mime);
+        if (write_file(svg, k_icon_svg)) die("Couldn't write %s", svg);
+        if (write_file(xml, k_mime_xml)) die("Couldn't write %s", xml);
+        char text[P * 3];
+        snprintf(text, sizeof text,
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=" APP_NAME "\n"
+            "GenericName=Roblox Studio\n"
+            "Comment=Roblox Studio on Linux, super light\n"
+            "Exec=\"%s\" launch %%u\n"
+            "Icon=" APP_ID "\n"
+            "Terminal=false\n"
+            "StartupNotify=true\n"
+            "StartupWMClass=robloxstudiobeta.exe\n"
+            "Categories=Development;IDE;\n"
+            "Keywords=roblox;studio;rbxl;luau;mcp;\n"
+            "MimeType=x-scheme-handler/roblox-studio;x-scheme-handler/roblox-studio-auth;"
+            "application/x-roblox-place;application/x-roblox-place+xml;application/x-roblox-model;\n"
+            "Actions=memory;stop;settings;\n\n"
+            "[Desktop Action memory]\nName=Memory use\nExec=\"%s\" status --notify\n\n"
+            "[Desktop Action stop]\nName=Force close Studio\nExec=\"%s\" stop\n\n"
+            "[Desktop Action settings]\nName=Settings\nExec=xdg-open \"%s/config\"\n",
+            g_self, g_self, g_self, g_conf_dir);
+        if (write_file(desktop, text)) die("Couldn't write %s", desktop);
+        for (int i = 0; k_mime_types[i]; i++) {
+            char *def[] = {"xdg-mime", "default", APP_ID ".desktop", (char *)k_mime_types[i], NULL};
+            quiet_run(def);
+        }
+    }
+    char mimedir[P]; snprintf(mimedir, sizeof mimedir, "%s/mime", data);
+    char *upm[] = {"update-mime-database", mimedir, NULL}; quiet_run(upm);
+    char *upd[] = {"update-desktop-database", apps, NULL}; quiet_run(upd);
+    char hicolor[P]; snprintf(hicolor, sizeof hicolor, "%s/icons/hicolor", data);
+    snprintf(file, sizeof file, "%s/index.theme", hicolor);
+    if (exists(file)) { char *gtk[] = {"gtk-update-icon-cache", "-f", "-t", hicolor, NULL}; quiet_run(gtk); }
+    if (!remove) {
+        ok(APP_NAME " is now an app: find it in your app menu.");
+        info("Roblox sign-in links, \"Edit in Studio\" buttons and .rbxl/.rbxlx files now open in ReStudios.");
+    }
+    return 0;
+}
+
+// --- one-time system tuning (needs your password) ----------------------------
+// Adds a low-priority swap file on disk as overflow behind zram. Linux's
+// out-of-memory guard closes apps when swap is 90% full; with overflow space
+// it rarely gets there, so Studio, your browser and Claude stop being closed.
+static int cmd_tune_system(int undo, const char *size) {
+    if (!isatty(0)) die("Run this in a terminal: restudio tune-system");
+    char gb[16];
+    snprintf(gb, sizeof gb, "%s", size && *size ? size : "4G");
+    for (char *c = gb; *c; c++) if (!isdigit((unsigned char)*c) && !(c[1] == 0 && (*c == 'G' || *c == 'g'))) die("Size looks like 4G or 6G.");
+    const char *script_add =
+        "set -e\n"
+        "if swapon --show=NAME --noheadings | grep -qx /swap/swapfile; then echo 'Already set up.'; exit 0; fi\n"
+        "fs=$(findmnt -no FSTYPE /)\n"
+        "if [ \"$fs\" = btrfs ]; then\n"
+        "  [ -d /swap ] || btrfs subvolume create /swap\n"
+        "  [ -f /swap/swapfile ] || btrfs filesystem mkswapfile --size \"$1\" /swap/swapfile\n"
+        "else\n"
+        "  mkdir -p /swap\n"
+        "  if [ ! -f /swap/swapfile ]; then fallocate -l \"$1\" /swap/swapfile; chmod 600 /swap/swapfile; mkswap /swap/swapfile; fi\n"
+        "fi\n"
+        "swapon -p 10 /swap/swapfile\n"
+        "grep -q '^/swap/swapfile ' /etc/fstab || echo '/swap/swapfile none swap defaults,pri=10 0 0' >> /etc/fstab\n"
+        "echo 'Done.'; swapon --show\n";
+    const char *script_undo =
+        "set -e\n"
+        "swapoff /swap/swapfile 2>/dev/null || true\n"
+        "sed -i '\\#^/swap/swapfile #d' /etc/fstab\n"
+        "rm -f /swap/swapfile\n"
+        "if [ \"$(findmnt -no FSTYPE /)\" = btrfs ] && [ -d /swap ]; then btrfs subvolume delete /swap; else rmdir /swap 2>/dev/null || true; fi\n"
+        "echo 'Removed.'; swapon --show\n";
+    if (undo) {
+        printf("This removes the overflow swap file /swap/swapfile and its /etc/fstab line.\n");
+    } else {
+        long avail = 0;
+        char *df[] = {"sh", "-c", "df -Pk / | awk 'NR==2{print $4}'", NULL};
+        char out[P]; path_of(out, "cache/df.txt"); mkdir_p(g_root); { char c2[P]; path_of(c2, "cache"); mkdir_p(c2); }
+        if (run(df, out) == 0) { char *t = read_file(out, NULL); if (t) { avail = atol(t) / 1024 / 1024; free(t); } }
+        printf("This makes Linux stop closing apps when memory runs out:\n\n"
+               "  · creates a %s swap file at /swap/swapfile (a btrfs subvolume if / is btrfs)\n"
+               "  · turns it on with LOW priority, so zram is still used first and the disk\n"
+               "    only catches overflow\n"
+               "  · adds one line to /etc/fstab so it stays after reboot\n\n"
+               "Free disk space on /: %ld GB. Undo any time: restudio tune-system --undo\n"
+               "It needs your password (sudo).\n", gb, avail);
+    }
+    printf("\nContinue? [y/N] ");
+    fflush(stdout);
+    char ans[8] = {0};
+    if (!fgets(ans, sizeof ans, stdin) || (ans[0] != 'y' && ans[0] != 'Y')) { printf("Nothing changed.\n"); return 0; }
+    char *argv[] = {"sudo", "sh", "-c", (char *)(undo ? script_undo : script_add), "restudio-tune", gb, NULL};
+    int rc = run(argv, NULL);
+    if (rc) die("Something went wrong (exit %d). Nothing else was changed.", rc);
     return 0;
 }
 
 static void usage(void) {
-    printf("#1 Skids ReStudios %s: Roblox Studio on Linux, super light\n\n"
+    printf(APP_NAME " %s: Roblox Studio on Linux, super light\n\n"
            "  restudio install         set up (one time; reuses TuxBlox's files if present)\n"
-           "  restudio update          get the newest compatibility layer\n"
-           "  restudio studio          start Roblox Studio\n"
+           "  restudio studio          start Roblox Studio (or click the app in your menu)\n"
            "  restudio open FILE.rbxl  open a place file\n"
            "  restudio stop            force-close Studio if it hangs\n"
-           "  restudio profile [NAME]  show or set: potato, low, normal\n"
-           "  restudio mcp-setup       connect Claude Code to Studio (one time)\n"
-           "  restudio mcp             the MCP server itself (your AI client runs this)\n"
            "  restudio status          memory use\n"
            "  restudio doctor          check your setup\n"
-           "  restudio desktop         add an app menu entry\n\n"
+           "  restudio profile [NAME]  show or set: potato, low, normal\n"
+           "  restudio mcp-setup       connect Claude Code to Studio (one time)\n"
+           "  restudio tune-system     stop Linux closing apps when memory runs out (one time, sudo)\n"
+           "  restudio integrate       add the app, logo and Roblox link handlers (--remove to undo)\n"
+           "  restudio update          get the newest compatibility layer\n"
+           "  restudio mcp             the MCP server itself (your AI client runs this)\n\n"
            "Settings: %s/config\n", VERSION, g_conf_dir);
 }
 
@@ -890,6 +1192,8 @@ int main(int argc, char **argv) {
     if (!home || home[0] != '/') { fprintf(stderr, "HOME is not set\n"); return 1; }
     if (getuid() == 0) { fprintf(stderr, "Don't run this as root.\n"); return 1; }
     g_color = isatty(2);
+    const char *nv = getenv("RESTUDIO_NOTIFY");
+    g_notify = !isatty(2) && is_exec("/usr/bin/notify-send") && !(nv && !strcmp(nv, "0"));
     const char *root = getenv("RESTUDIO_ROOT");
     const char *xdg_data = getenv("XDG_DATA_HOME"), *xdg_conf = getenv("XDG_CONFIG_HOME");
     if (root && root[0] == '/') snprintf(g_root, sizeof g_root, "%s", root);
@@ -902,16 +1206,41 @@ int main(int argc, char **argv) {
 
     const char *cmd = argc > 1 ? argv[1] : "help";
     if (!strcmp(cmd, "studio")) return cmd_studio(argc > 2 ? argv[2] : NULL);
+    // "launch" is what the app menu entry runs: no argument starts Studio, a
+    // roblox-studio: / roblox-studio-auth: link (sign-in, "Edit" buttons on the
+    // website) is handed to Studio, and a place file is opened.
+    if (!strcmp(cmd, "launch")) {
+        const char *a = argc > 2 ? argv[2] : NULL;
+        if (!a || !*a) return cmd_studio(NULL);
+        if (!strncmp(a, "roblox-studio", 13)) return cmd_studio(a);
+        static char path[P];
+        if (!strncmp(a, "file://", 7)) { // file:///home/x/My%20Place.rbxl
+            size_t j = 0;
+            for (const char *q = a + 7; *q && j + 1 < sizeof path; q++) {
+                if (*q == '%' && isxdigit((unsigned char)q[1]) && isxdigit((unsigned char)q[2])) {
+                    char hex[3] = {q[1], q[2], 0};
+                    path[j++] = (char)strtol(hex, NULL, 16); q += 2;
+                } else path[j++] = *q;
+            }
+            path[j] = 0; a = path;
+        }
+        return cmd_open(a);
+    }
+    if (!strncmp(cmd, "roblox-studio", 13)) return cmd_studio(cmd);
     if (!strcmp(cmd, "open")) { if (argc < 3) die("Usage: restudio open FILE.rbxl"); return cmd_open(argv[2]); }
     if (!strcmp(cmd, "install")) return cmd_install(argc > 2 && !strcmp(argv[2], "--download"));
     if (!strcmp(cmd, "update")) return cmd_install(1);
     if (!strcmp(cmd, "mcp")) return cmd_mcp(argc - 2, argv + 2);
     if (!strcmp(cmd, "mcp-setup")) return cmd_mcp_setup();
-    if (!strcmp(cmd, "status")) return cmd_status();
+    if (!strcmp(cmd, "status")) return cmd_status(argc > 2 && !strcmp(argv[2], "--notify"));
     if (!strcmp(cmd, "doctor")) return cmd_doctor();
     if (!strcmp(cmd, "stop")) return cmd_stop();
     if (!strcmp(cmd, "profile")) return cmd_profile(argc > 2 ? argv[2] : NULL);
-    if (!strcmp(cmd, "desktop")) return cmd_desktop();
+    if (!strcmp(cmd, "integrate") || !strcmp(cmd, "desktop")) return cmd_integrate(argc > 2 && !strcmp(argv[2], "--remove"));
+    if (!strcmp(cmd, "tune-system")) {
+        int undo = argc > 2 && !strcmp(argv[2], "--undo");
+        return cmd_tune_system(undo, undo ? NULL : (argc > 2 ? argv[2] : NULL));
+    }
     if (!strcmp(cmd, "--version") || !strcmp(cmd, "version")) { printf("%s\n", VERSION); return 0; }
     usage();
     return strcmp(cmd, "help") && strcmp(cmd, "--help") && strcmp(cmd, "-h") ? 1 : 0;

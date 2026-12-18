@@ -1,32 +1,66 @@
-# #1 Skids ReStudios 🏆
+<p align="center">
+  <img src="brand/icons/256x256.png" width="160" alt="#1 Skids ReStudios logo">
+</p>
 
-**Roblox Studio on Linux, super duper light.** Made for cheap laptops (4 GB RAM, 2-core CPU, integrated graphics) that need to run Roblox Studio *and* Claude at the same time.
+<h1 align="center">#1 Skids ReStudios</h1>
 
-Built from [TuxBlox](https://github.com/tuxblox/tuxblox)'s code: its GTK launcher is replaced by **one 43 KB C program** with no dependencies.
+<p align="center"><b>Roblox Studio on Linux, as its own super-light app.</b><br>
+Made for cheap laptops (4 GB RAM, 2-core CPU, integrated graphics) running Roblox Studio <i>and</i> Claude at the same time.</p>
 
-| | TuxBlox launcher | **ReStudios** |
+---
+
+Built from [TuxBlox](https://github.com/tuxblox/tuxblox)'s code: its GTK launcher is replaced by **one 60 KB C program** that brings its own logo, sets up the app, and gets out of the way.
+
+| | TuxBlox launcher | **ReStudios 2.0** |
 |---|---|---|
-| Launcher size | 13.9 MB + 40 MB UI library | **43 KB** |
-| Startup | GTK window | **~1 ms** |
+| Launcher size | 13.9 MB + 40 MB UI library | **60 KB**, logo included |
+| Startup | GTK window | **~2 ms** |
 | Memory while Studio runs | launcher/watcher can stay open | **0 MB**: it hands over to Studio and exits |
 | Dependencies | GTK 4, libadwaita, WebKit… | **just libc** (uses `curl`, `tar`, `zstd` to install) |
-| Low-end tuning | manual | **built in**: `potato` profile |
-| MCP for Claude | gateway | gateway **+ protocol-version fix** |
+| Survives Linux closing other apps for memory | no: Studio dies with whatever started it | **yes**: Studio runs as its own app |
+| Studio closed last in a memory emergency | no | **yes** (`protect_studio`) |
+| CPU and disk priority for Studio | no | **4× the default weight** |
+| Tells you when Linux closed Studio | no | **yes**, on next start |
+| Low-end profile | manual | **built in**: `potato` |
+| MCP for Claude | gateway | gateway + **protocol-version fix** + **clean shutdown** + **switches MCP on for you** |
 
-> Roblox Studio itself is still Roblox Studio: expect it to use about 1–1.5 GB. ReStudios cuts everything *around* it to zero and makes Studio do less work per frame.
+> Roblox Studio itself is still Roblox Studio: expect 700–800 MB of RAM plus swap. ReStudios cuts everything *around* it to zero, makes Studio do less work per frame, and keeps Linux from closing it.
 
 ## Install
 
 ```bash
 git clone https://github.com/geotheskid/skids-restudios
 cd skids-restudios
-make install          # builds in under a second, installs to ~/.local/bin
+make install          # builds in a second; installs the app, logo and link handlers
 restudio install      # gets the compatibility layer (reuses TuxBlox's if you have it)
-restudio desktop      # optional: adds "#1 Skids ReStudios" to your app menu
-restudio studio       # first run installs Roblox Studio, then opens it
+restudio tune-system  # one time, asks for your password: stops Linux closing apps (see below)
 ```
 
-You need `gcc` (or `clang`), `make`, `curl`, `tar` and `zstd`. Every distro has them.
+Then open **#1 Skids ReStudios** from your app menu. The first start installs Roblox Studio from Roblox's servers (a few minutes).
+
+You need `gcc` (or `clang`), `make`, `curl`, `tar` and `zstd`.
+
+## It's its own app
+
+* **Logo and app menu entry**, plus the right-click actions **Memory use**, **Force close Studio** and **Settings**.
+* **Roblox sign-in links** (`roblox-studio-auth:`) and **"Edit in Studio" buttons** on roblox.com open in ReStudios.
+* **`.rbxl`, `.rbxlx`, `.rbxm` files** open in ReStudios from your file manager.
+* **Notifications** when started from the menu: starting, a memory warning, or "Linux closed Studio last time".
+* Undo with `restudio integrate --remove`.
+
+## Why Studio "crashed" (and the fix)
+
+On a 4 GB laptop Studio rarely crashes by itself. What happens is that **Linux's out-of-memory guard (`systemd-oomd`) force-closes the app using the most swap once swap is 90% full**. That can be your browser (every tab closes at once), the Claude app, or Studio.
+
+ReStudios 2.0 deals with it in layers:
+
+1. **Studio is its own app** (its own systemd scope). Before, Studio belonged to whatever started it, so when Linux closed that app, Studio died too.
+2. **`protect_studio`** (on by default) tells the guard to close other apps first and Studio only as a last resort. The flip side: when memory runs out, your browser or the Claude app is closed instead.
+3. **`restudio tune-system`** (one time, asks for your password) adds a low-priority swap file on disk *behind* zram. zram is still used first, and the disk only catches overflow, so swap rarely reaches 90% and the guard rarely needs to close anything. Undo with `restudio tune-system --undo`.
+4. **A warning before launch** when memory is tight, naming your browser or the Claude app if they're open.
+5. **After a kill, the next start says so**, so it's never a mystery.
+
+The biggest single win is still **closing the Claude desktop app (about 1 GB) and using Claude Code in a terminal**, which does the same MCP work.
 
 ## Connect Claude (MCP)
 
@@ -34,26 +68,41 @@ You need `gcc` (or `clang`), `make`, `curl`, `tar` and `zstd`. Every distro has 
 restudio mcp-setup
 ```
 
-Then, once in Studio: **Assistant → … → Manage MCP Servers → Enable Studio as MCP server**. Keep Studio open with a place loaded and restart Claude Code.
+This registers ReStudios with Claude Code and, if Studio is closed, turns on Studio's **Enable Studio as MCP server** switch for you. Open a place, keep Studio open, and restart Claude Code. Other MCP clients: command `~/.local/bin/restudio`, args `["mcp"]`.
 
-**Other MCP clients:** use command `~/.local/bin/restudio` with args `["mcp"]`.
-
-The gateway also fixes `Server's protocol version is not supported`: if Studio answers with a newer MCP version than your client accepts, the handshake is answered with the version the client asked for.
+The gateway:
+* **fixes `Server's protocol version is not supported`** by answering the handshake with the version your client asked for;
+* **starts beside a running Studio immediately** (`--immediate`);
+* **closes Roblox's MCP server when your client disconnects**, so no 20–35 MB processes pile up.
 
 ## Commands
 
 ```
-restudio studio          start Roblox Studio
+restudio studio          start Roblox Studio (or click the app)
 restudio open FILE.rbxl  open a place file
 restudio stop            force-close Studio if it hangs
-restudio profile [NAME]  potato | low | normal
-restudio mcp-setup       connect Claude Code (one time)
-restudio status          memory use of Studio, its panels, MCP and Claude
+restudio status          memory use of Studio, its panels, MCP and Claude (RAM + swap)
 restudio doctor          check your setup
+restudio profile [NAME]  potato | low | normal
+restudio mcp-setup       connect Claude Code to Studio (one time)
+restudio tune-system     stop Linux closing apps when memory runs out (one time, sudo)
+restudio integrate       add the app, logo and link handlers (--remove to undo)
 restudio update          get the newest compatibility layer
 ```
 
-## Profiles and customizing
+## Settings
+
+`~/.config/skids-restudios/config`. Right-click the app → **Settings**.
+
+```ini
+profile = potato        # potato | low | normal
+# fps_cap = 30          # viewport FPS cap, 0 = off
+# webview_gpu = 0       # web panels (Toolbox, start page) on the GPU
+# parallel_shaders = 0  # compile shaders on every core
+# priority = 1          # Studio gets 4x CPU and disk weight
+# protect_studio = 1    # memory emergency: close other apps before Studio
+# gamemode = 1          # use Feral GameMode when installed
+```
 
 | | potato (default) | low | normal |
 |---|---|---|---|
@@ -62,38 +111,29 @@ restudio update          get the newest compatibility layer
 | Web panels on GPU | no (saves shared video RAM) | yes | yes |
 | Low-graphics FastFlags | no shadows, grass, post-FX or MSAA; low textures | lighter | none |
 
-Edit `~/.config/skids-restudios/config` to override anything:
-
-```ini
-profile = potato
-fps_cap = 40
-webview_gpu = 1
-```
-
-Add your own FastFlags in `~/.config/skids-restudios/flags.json` (replaces the profile's flags):
-
-```json
-{ "DFIntTaskSchedulerTargetFps": "60" }
-```
+Your own FastFlags go in `~/.config/skids-restudios/flags.json` (replaces the profile's): `{ "DFIntTaskSchedulerTargetFps": "60" }`.
 
 Also set **File → Studio Settings → Rendering → Editor Quality Level → Level 1** once in Studio.
 
-## Tips for 4 GB laptops
+## Hyprland
 
-**If your apps or browser tabs suddenly close:** that's Linux's out-of-memory guard (`systemd-oomd`), not Studio. When RAM and swap pass 90% it force-closes the biggest app, often your browser (all tabs at once) or the Claude app. ReStudios runs Studio as its own app so it isn't taken down with them, and warns you at launch when memory is tight. Run `restudio status` to see what's using memory.
+Studio's windows don't need blur, shadows or animations. Skipping them leaves the integrated GPU for the viewport:
 
-
-* **Use Claude Code in a terminal, not the desktop app.** The desktop app is a whole browser (around 1 GB). `restudio status` shows you.
-* Keep zram swap on (`restudio doctor` checks).
-* Close browser tabs while Studio is open.
-* Hyprland: `animations { enabled = false }` and `decoration { blur { enabled = false } }`.
+```lua
+hl.window_rule({
+    match     = { class = "^(robloxstudiobeta\\.exe)$" },
+    no_blur   = true,
+    no_shadow = true,
+    no_anim   = true,
+})
+```
 
 ## Where things live
 
 * `~/.local/bin/restudio`: the program
-* `~/.local/share/skids-restudios/`: compatibility layer, Studio and logs
+* `~/.local/share/skids-restudios/`: compatibility layer, Studio, logs
 * `~/.config/skids-restudios/`: your settings
 
 ## Credits and license
 
-GPL-3.0-or-later, like TuxBlox. See [NOTICE.md](NOTICE.md). This project is not affiliated with TuxBlox or Roblox Corporation. It runs the official, unmodified Roblox Studio.
+GPL-3.0-or-later, like TuxBlox. See [NOTICE.md](NOTICE.md). Not affiliated with TuxBlox or Roblox Corporation. ReStudios runs the official, unmodified Roblox Studio.

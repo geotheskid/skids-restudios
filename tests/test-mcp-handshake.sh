@@ -21,7 +21,7 @@ out=$(printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-  | RESTUDIO_ROOT="$root" XDG_CONFIG_HOME="$root/cfg" "$here/restudio" mcp 2>/dev/null)
+  | RESTUDIO_NOTIFY=0 RESTUDIO_ROOT="$root" XDG_CONFIG_HOME="$root/cfg" "$here/restudio" mcp 2>/dev/null)
 echo "$out"
 echo "$out" | head -1 | grep -q '"protocolVersion":"2025-06-18"' || { echo "FAIL: handshake not fixed"; exit 1; }
 echo "$out" | sed -n 2p | grep -q '"protocolVersion":"2026-07-28"' || { echo "FAIL: later messages must pass through untouched"; exit 1; }
