@@ -353,18 +353,28 @@ static void ensure_self_update(void) {
     if (d) closedir(d);
 }
 
+// Under the layer a Windows program's process name is not its .exe name
+// (Studio shows up as "Main"), so match on the command line instead.
+static int cmdline_has(const char *pid, const char *needle) {
+    char p[64], buf[4096];
+    snprintf(p, sizeof p, "/proc/%s/cmdline", pid);
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    for (ssize_t i = 0; i < n; i++) if (!buf[i]) buf[i] = ' ';
+    buf[n] = 0;
+    return strcasestr(buf, needle) != NULL;
+}
+
 static int studio_running(void) {
     DIR *d = opendir("/proc");
     struct dirent *e;
     int found = 0;
     while (d && !found && (e = readdir(d))) {
         if (!isdigit((unsigned char)e->d_name[0])) continue;
-        char p[64], comm[64] = {0};
-        snprintf(p, sizeof p, "/proc/%s/comm", e->d_name);
-        FILE *f = fopen(p, "r");
-        if (!f) continue;
-        if (fgets(comm, sizeof comm, f) && !strncmp(comm, "RobloxStudioBet", 15)) found = 1;
-        fclose(f);
+        found = cmdline_has(e->d_name, "RobloxStudioBeta.exe");
     }
     if (d) closedir(d);
     return found;
@@ -694,7 +704,8 @@ static long rss_kb(const char *pid) {
     snprintf(p, sizeof p, "/proc/%s/status", pid);
     FILE *f = fopen(p, "r");
     if (!f) return 0;
-    while (fgets(line, sizeof line, f)) if (!strncmp(line, "VmRSS:", 6)) { kb = atol(line + 6); break; }
+    while (fgets(line, sizeof line, f))
+        if (!strncmp(line, "VmRSS:", 6) || !strncmp(line, "VmSwap:", 7)) kb += atol(strchr(line, ':') + 1);
     fclose(f);
     return kb;
 }
@@ -713,14 +724,14 @@ static int cmd_status(void) {
         fclose(f);
         comm[strcspn(comm, "\n")] = 0;
         long kb = rss_kb(e->d_name);
-        if (!strncmp(comm, "RobloxStudioBet", 15)) studio += kb;
+        if (cmdline_has(e->d_name, "RobloxStudioBeta.exe")) studio += kb;
         else if (strstr(comm, "WebKit") || strstr(comm, "webview2")) web += kb;
-        else if (!strncmp(comm, "StudioMCP", 9)) mcp += kb;
+        else if (cmdline_has(e->d_name, "StudioMCP.exe")) mcp += kb;
         else if (!strcmp(comm, "wineserver") || !strcmp(comm, "main") || strstr(comm, ".exe")) layer += kb;
         else if (!strncmp(comm, "claude", 6)) claude += kb;
     }
     if (d) closedir(d);
-    printf("Memory in use:\n");
+    printf("Memory in use (RAM + swap):\n");
     printf("  Roblox Studio        %6ld MB\n", studio / 1024);
     printf("  Studio web panels    %6ld MB\n", web / 1024);
     printf("  Studio MCP server    %6ld MB\n", mcp / 1024);
@@ -728,13 +739,17 @@ static int cmd_status(void) {
     printf("  Claude               %6ld MB\n", claude / 1024);
     printf("  restudio itself           0 MB  (it exits after launching)\n");
     FILE *m = fopen("/proc/meminfo", "r");
-    long total = 0, avail = 0; char line[128];
+    long total = 0, avail = 0, stot = 0, sfree = 0; char line[128];
     while (m && fgets(line, sizeof line, m)) {
         if (!strncmp(line, "MemTotal:", 9)) total = atol(line + 9);
         if (!strncmp(line, "MemAvailable:", 13)) avail = atol(line + 13);
+        if (!strncmp(line, "SwapTotal:", 10)) stot = atol(line + 10);
+        if (!strncmp(line, "SwapFree:", 9)) sfree = atol(line + 9);
     }
     if (m) fclose(m);
-    printf("  System: %ld MB free of %ld MB\n", avail / 1024, total / 1024);
+    printf("  System: %ld MB free of %ld MB · swap %ld of %ld MB used\n", avail / 1024, total / 1024,
+           (stot - sfree) / 1024, stot / 1024);
+    if (stot && sfree * 10 < stot) printf("  ! Swap is almost full: close the Claude desktop app or browser tabs to avoid freezes.\n");
     return 0;
 }
 
