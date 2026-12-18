@@ -13,9 +13,9 @@ Built from [TuxBlox](https://github.com/tuxblox/tuxblox)'s code: its GTK launche
 
 | | TuxBlox launcher | **ReStudios 2.0** |
 |---|---|---|
-| Launcher size | 13.9 MB + 40 MB UI library | **60 KB**, logo included |
+| Launcher size | 13.9 MB + 40 MB UI library | **64 KB**, logo included (+ 36 KB home window) |
 | Startup | GTK window | **~2 ms** |
-| Memory while Studio runs | launcher/watcher can stay open | **0 MB**: it hands over to Studio and exits |
+| Memory while Studio runs | launcher/watcher can stay open | **0 MB**: the home window closes on Launch |
 | Dependencies | GTK 4, libadwaita, WebKit… | **just libc** (uses `curl`, `tar`, `zstd` to install) |
 | Survives Linux closing other apps for memory | no: Studio dies with whatever started it | **yes**: Studio runs as its own app |
 | Studio closed last in a memory emergency | no | **yes** (`protect_studio`) |
@@ -38,9 +38,19 @@ restudio tune-system  # one time, asks for your password: stops Linux closing ap
 
 Then open **#1 Skids ReStudios** from your app menu. The first start installs Roblox Studio from Roblox's servers (a few minutes).
 
-You need `gcc` (or `clang`), `make`, `curl`, `tar` and `zstd`.
+You need `gcc` (or `clang`), `make`, `curl`, `tar` and `zstd`, plus GTK 4 for the home window.
 
 ## It's its own app
+
+<p align="center"><img src="brand/home-window.png" width="420" alt="ReStudios home window"></p>
+
+Opening the app shows a small **home window** with three tabs:
+
+* **Home**: Launch Studio, whether Studio and Claude MCP are ready, free memory, and the performance profile.
+* **Logs**: the latest ReStudios and Studio logs, newest first.
+* **About**: what ReStudios is, plus links to GitHub and TuxBlox.
+
+**Press Launch and the window closes completely**, so it uses no memory while you work in Studio. Enter launches and Esc closes. The window needs GTK 4 (`make` builds it when GTK 4 is installed); set `home = 0` in Settings to go straight into Studio.
 
 * **Logo and app menu entry**, plus the right-click actions **Memory use**, **Force close Studio** and **Settings**.
 * **Roblox sign-in links** (`roblox-studio-auth:`) and **"Edit in Studio" buttons** on roblox.com open in ReStudios.
@@ -78,7 +88,8 @@ The gateway:
 ## Commands
 
 ```
-restudio studio          start Roblox Studio (or click the app)
+restudio home            open the home window (what the app does)
+restudio studio          start Roblox Studio right away
 restudio open FILE.rbxl  open a place file
 restudio stop            force-close Studio if it hangs
 restudio status          memory use of Studio, its panels, MCP and Claude (RAM + swap)
@@ -102,6 +113,7 @@ profile = potato        # potato | low | normal
 # priority = 1          # Studio gets 4x CPU and disk weight
 # protect_studio = 1    # memory emergency: close other apps before Studio
 # gamemode = 1          # use Feral GameMode when installed
+# home = 1              # app opens the home window first; 0 = straight into Studio
 ```
 
 | | potato (default) | low | normal |
@@ -117,7 +129,7 @@ Also set **File → Studio Settings → Rendering → Editor Quality Level → L
 
 ## Hyprland
 
-Studio's windows don't need blur, shadows or animations. Skipping them leaves the integrated GPU for the viewport:
+Studio's windows don't need blur, shadows, animations or see-through opacity. Skipping them leaves the integrated GPU for the viewport. The second rule floats the home window in the middle of the screen:
 
 ```lua
 hl.window_rule({
@@ -125,12 +137,20 @@ hl.window_rule({
     no_blur   = true,
     no_shadow = true,
     no_anim   = true,
+    opacity   = "1.0 override",
+})
+hl.window_rule({
+    match   = { class = "^(io\\.github\\.geotheskid\\.ReStudios)$" },
+    float   = true,
+    center  = true,
+    opacity = "1.0 override",
 })
 ```
 
 ## Where things live
 
 * `~/.local/bin/restudio`: the program
+* `~/.local/bin/restudio-home`: the home window
 * `~/.local/share/skids-restudios/`: compatibility layer, Studio, logs
 * `~/.config/skids-restudios/`: your settings
 

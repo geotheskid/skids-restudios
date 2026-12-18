@@ -40,7 +40,7 @@
 
 #include "icon_svg.h"
 
-#define VERSION "2.0.0"
+#define VERSION "2.1.0"
 #define APP_NAME "#1 Skids ReStudios"
 #define APP_ID "skids-restudios"
 #define P PATH_MAX
@@ -171,7 +171,7 @@ static const char *json_str(const char *text, const char *key, char *out, size_t
 // ---------------------------------------------------------------- config
 typedef struct {
     char profile[32];
-    int fps_cap, vsync, parallel_shaders, webview_gpu, quiet_logs, gamemode, priority, protect_studio;
+    int fps_cap, vsync, parallel_shaders, webview_gpu, quiet_logs, gamemode, priority, protect_studio, home;
 } Config;
 
 static const char *k_potato_flags =
@@ -210,6 +210,7 @@ static const char *k_default_conf =
     "# priority = 1            # 1 = Studio gets more CPU and disk time than other apps\n"
     "# gamemode = 1            # 1 = use Feral GameMode when it's installed\n"
     "# protect_studio = 1      # 1 = when memory runs out, Linux closes other apps before Studio\n"
+    "# home = 1                # 1 = the app opens the home window first, 0 = straight into Studio\n"
     "#\n"
     "# Your own FastFlags: create flags.json next to this file, e.g.\n"
     "#   { \"DFIntTaskSchedulerTargetFps\": \"60\" }\n"
@@ -219,7 +220,7 @@ static void apply_profile(Config *c) {
     if (!strcmp(c->profile, "low")) { c->fps_cap = 45; c->vsync = 1; c->parallel_shaders = 0; c->webview_gpu = 1; }
     else if (!strcmp(c->profile, "normal")) { c->fps_cap = 0; c->vsync = 1; c->parallel_shaders = 1; c->webview_gpu = 1; }
     else { snprintf(c->profile, sizeof c->profile, "potato"); c->fps_cap = 30; c->vsync = 1; c->parallel_shaders = 0; c->webview_gpu = 0; }
-    c->quiet_logs = 1; c->gamemode = 1; c->priority = 1; c->protect_studio = 1;
+    c->quiet_logs = 1; c->gamemode = 1; c->priority = 1; c->protect_studio = 1; c->home = 1;
 }
 
 static void load_config(Config *c) {
@@ -250,6 +251,7 @@ static void load_config(Config *c) {
             else if (!strcmp(k, "gamemode")) c->gamemode = n;
             else if (!strcmp(k, "priority")) c->priority = n;
             else if (!strcmp(k, "protect_studio")) c->protect_studio = n;
+            else if (!strcmp(k, "home")) c->home = n;
         }
     }
     if (f) fclose(f);
@@ -1028,6 +1030,51 @@ static int cmd_profile(const char *name) {
     return 0;
 }
 
+// ---------------------------------------------------------------- home window
+// Facts for the home window, one key=value per line.
+static int cmd_info(void) {
+    Config c; load_config(&c);
+    char exe[P], dir[P], comp[P], rel[P], user[P];
+    int installed = newest_version_file("RobloxStudioBeta.exe", exe, dir) == 0;
+    compat_main(comp);
+    path_of(rel, "compat/.release");
+    char *r = read_file(rel, NULL); if (r) trim(r);
+    int mcp = 0;
+    if (prefix_user_dir(user) == 0) {
+        char ad[P]; snprintf(ad, sizeof ad, "%s/AppData/Local/Roblox/AssistantSettings", user);
+        DIR *d = opendir(ad); struct dirent *e;
+        while (d && (e = readdir(d))) {
+            if (!strstr(e->d_name, ".json")) continue;
+            char f[P]; snprintf(f, sizeof f, "%s/%s", ad, e->d_name);
+            char *t = read_file(f, NULL);
+            if (t) { char *m = strstr(t, "\"mcp-server\""); if (m && strstr(m, "true") && strstr(m, "true") < m + 60) mcp = 1; free(t); }
+        }
+        if (d) closedir(d);
+    }
+    const char *slash = strrchr(dir, '/');
+    printf("version=%s\nlayer_installed=%d\nlayer_release=%s\nstudio_installed=%d\nstudio_version=%s\n"
+           "studio_running=%d\nprofile=%s\nmem_free_mb=%ld\nswap_free_mb=%ld\nmcp_enabled=%d\n"
+           "root=%s\nconfig=%s/config\n",
+           VERSION, is_exec(comp), r ? r : "", installed, installed && slash ? slash + 1 : "",
+           studio_running(), c.profile, meminfo_kb("MemAvailable:") / 1024, meminfo_kb("SwapFree:") / 1024,
+           mcp, g_root, g_conf_dir);
+    free(r);
+    return 0;
+}
+
+// The app menu opens the home window when there's a screen and it's installed.
+static int open_home(void) {
+    char home[P];
+    snprintf(home, sizeof home, "%s", g_self);
+    char *sl = strrchr(home, '/');
+    if (!sl) return -1;
+    snprintf(sl + 1, sizeof home - (size_t)(sl + 1 - home), "restudio-home");
+    if (!is_exec(home) || (!getenv("WAYLAND_DISPLAY") && !getenv("DISPLAY"))) return -1;
+    char *argv[] = {home, NULL};
+    execv(home, argv);
+    return -1;
+}
+
 // ---------------------------------------------------------------- desktop app
 static const char *k_mime_types[] = {
     "x-scheme-handler/roblox-studio", "x-scheme-handler/roblox-studio-auth",
@@ -1091,11 +1138,12 @@ static int cmd_integrate(int remove) {
             "Keywords=roblox;studio;rbxl;luau;mcp;\n"
             "MimeType=x-scheme-handler/roblox-studio;x-scheme-handler/roblox-studio-auth;"
             "application/x-roblox-place;application/x-roblox-place+xml;application/x-roblox-model;\n"
-            "Actions=memory;stop;settings;\n\n"
+            "Actions=studio;memory;stop;settings;\n\n"
+            "[Desktop Action studio]\nName=Launch Studio now\nExec=\"%s\" studio\n\n"
             "[Desktop Action memory]\nName=Memory use\nExec=\"%s\" status --notify\n\n"
             "[Desktop Action stop]\nName=Force close Studio\nExec=\"%s\" stop\n\n"
             "[Desktop Action settings]\nName=Settings\nExec=xdg-open \"%s/config\"\n",
-            g_self, g_self, g_self, g_conf_dir);
+            g_self, g_self, g_self, g_self, g_conf_dir);
         if (write_file(desktop, text)) die("Couldn't write %s", desktop);
         for (int i = 0; k_mime_types[i]; i++) {
             char *def[] = {"xdg-mime", "default", APP_ID ".desktop", (char *)k_mime_types[i], NULL};
@@ -1211,7 +1259,11 @@ int main(int argc, char **argv) {
     // website) is handed to Studio, and a place file is opened.
     if (!strcmp(cmd, "launch")) {
         const char *a = argc > 2 ? argv[2] : NULL;
-        if (!a || !*a) return cmd_studio(NULL);
+        if (!a || !*a) {
+            Config c; load_config(&c);
+            if (c.home) open_home();   // only returns if the window can't open
+            return cmd_studio(NULL);
+        }
         if (!strncmp(a, "roblox-studio", 13)) return cmd_studio(a);
         static char path[P];
         if (!strncmp(a, "file://", 7)) { // file:///home/x/My%20Place.rbxl
@@ -1227,6 +1279,8 @@ int main(int argc, char **argv) {
         return cmd_open(a);
     }
     if (!strncmp(cmd, "roblox-studio", 13)) return cmd_studio(cmd);
+    if (!strcmp(cmd, "home")) { open_home(); die("The home window isn't installed: run 'make install'."); }
+    if (!strcmp(cmd, "info")) return cmd_info();
     if (!strcmp(cmd, "open")) { if (argc < 3) die("Usage: restudio open FILE.rbxl"); return cmd_open(argv[2]); }
     if (!strcmp(cmd, "install")) return cmd_install(argc > 2 && !strcmp(argv[2], "--download"));
     if (!strcmp(cmd, "update")) return cmd_install(1);
