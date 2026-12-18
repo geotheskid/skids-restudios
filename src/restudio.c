@@ -26,6 +26,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netdb.h>
+#include <sys/socket.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -40,7 +42,7 @@
 
 #include "icon_svg.h"
 
-#define VERSION "2.3.0"
+#define VERSION "2.4.0"
 #define APP_NAME "#1 Skids ReStudios"
 #define APP_ID "skids-restudios"
 #define P PATH_MAX
@@ -343,27 +345,32 @@ static void set_launch_env(const Config *c) {
 // Writes ClientSettings/ClientAppSettings.json into every Studio version.
 static int write_fastflags(void) {
     Config c; load_config(&c);
-    char user_flags[P], vdir[P];
+    char user_flags[P], vdir[P], user[P];
     snprintf(user_flags, sizeof user_flags, "%s/flags.json", g_conf_dir);
     char *custom = read_file(user_flags, NULL);
     const char *flags = custom ? custom
                        : !strcmp(c.profile, "potato") ? k_potato_flags
                        : !strcmp(c.profile, "low") ? k_low_flags : "{}";
+    int empty = strspn(flags, " \t\r\n{}") == strlen(flags);
     int n = 0;
+    // Current Studio reads AppData/Local/Roblox/ClientSettings/ClientAppSettings.json
+    // (its log calls the per-version folder a "legacy location"). The old
+    // copies are removed so Studio never sees two different sets of flags.
+    if (prefix_user_dir(user) == 0) {
+        char dir[P], file[P];
+        snprintf(dir, sizeof dir, "%s/AppData/Local/Roblox/ClientSettings", user);
+        snprintf(file, sizeof file, "%s/ClientAppSettings.json", dir);
+        if (empty) unlink(file);
+        else { mkdir_p(dir); if (write_file(file, flags) == 0) n++; }
+    }
     if (versions_dir(vdir) == 0) {
         DIR *d = opendir(vdir);
         struct dirent *e;
         while (d && (e = readdir(d))) {
             if (e->d_name[0] == '.') continue;
-            char exe[P], dir[P], file[P];
-            snprintf(exe, sizeof exe, "%s/%s/RobloxStudioBeta.exe", vdir, e->d_name);
-            if (!exists(exe)) continue;
-            snprintf(dir, sizeof dir, "%s/%s/ClientSettings", vdir, e->d_name);
-            snprintf(file, sizeof file, "%s/ClientAppSettings.json", dir);
-            int empty = strspn(flags, " \t\r\n{}") == strlen(flags);
-            if (empty) { unlink(file); continue; }
-            mkdir_p(dir);
-            if (write_file(file, flags) == 0) n++;
+            char legacy[P];
+            snprintf(legacy, sizeof legacy, "%s/%s/ClientSettings/ClientAppSettings.json", vdir, e->d_name);
+            unlink(legacy);
         }
         if (d) closedir(d);
     }
@@ -416,13 +423,30 @@ static int cmdline_has(const char *pid, const char *exe) {
     return 0;
 }
 
+// True if this process runs in our Wine prefix (not TuxBlox's or another one).
+static int in_our_prefix(const char *pid) {
+    char path[64], want[P + 16];
+    static char env[65536];
+    snprintf(path, sizeof path, "/proc/%s/environ", pid);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, env, sizeof env - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    env[n] = 0;
+    int len = snprintf(want, sizeof want, "WINEPREFIX=%s/runtime/pfx", g_root);
+    for (ssize_t i = 0; i < n; i += strlen(env + i) + 1)
+        if (!strncmp(env + i, want, len) && (env[i + len] == 0 || env[i + len] == '/')) return 1;
+    return 0;
+}
+
 static int studio_running(void) {
     DIR *d = opendir("/proc");
     struct dirent *e;
     int found = 0;
     while (d && !found && (e = readdir(d))) {
         if (!isdigit((unsigned char)e->d_name[0])) continue;
-        found = cmdline_has(e->d_name, "RobloxStudioBeta.exe");
+        found = cmdline_has(e->d_name, "RobloxStudioBeta.exe") && in_our_prefix(e->d_name);
     }
     if (d) closedir(d);
     return found;
@@ -461,14 +485,48 @@ static void check_last_exit(void) {
 }
 
 // Detaches and replaces this process with the compatibility layer.
-static _Noreturn void launch_detached(const Config *c, const char *target, const char *arg) {
+// 1 when Roblox has published a Studio version that isn't installed yet.
+// Studio then updates itself on launch and restarts on its start page,
+// dropping the place or link it was asked to open. Quick (3 s max) and
+// quiet: offline or an odd reply counts as "no update".
+static int studio_update_pending(char *latest, size_t lsz) {
+    char out[P], vdir[P], exe[P];
+    path_of(out, "cache"); mkdir_p(out);
+    path_of(out, "cache/client-version.json");
+    char *argv[] = {"curl", "-fsS", "--max-time", "3", "--proto", "=https", "-o", out,
+                    "https://clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64", NULL};
+    if (run(argv, "/dev/null")) return 0;
+    char *t = read_file(out, NULL);
+    if (!t) return 0;
+    char v[96] = "";
+    json_str(t, "clientVersionUpload", v, sizeof v);
+    free(t);
+    if (strncmp(v, "version-", 8) || versions_dir(vdir)) return 0;
+    if (latest) snprintf(latest, lsz, "%s", v);
+    snprintf(exe, sizeof exe, "%s/%s/RobloxStudioBeta.exe", vdir, v);
+    return !exists(exe);
+}
+
+static int udp_works(void);
+static int g_check_network;
+static int g_open_file; // cmd_studio's uri is a Windows path to a place file // set when Studio is opening: warn if this Wi-Fi blocks Team Create
+
+static _Noreturn void launch_detached(const Config *c, const char *target, char *const *args) {
     char compat[P], log[P], logdir[P];
     compat_main(compat);
     path_of(logdir, "logs"); mkdir_p(logdir);
     snprintf(log, sizeof log, "%s/last-launch.log", logdir);
     pid_t pid = fork();
     if (pid < 0) die("fork failed");
-    if (pid > 0) exit(0);
+    if (pid > 0) {
+        // Studio is already starting in the child; checking the network now
+        // costs it nothing.
+        const char *nc = getenv("RESTUDIO_NETCHECK");
+        if (g_check_network && !(nc && !strcmp(nc, "0")) && udp_works() == 0)
+            warn("This Wi-Fi blocks the connection Team Create uses, so shared places won't open on it. "
+                 "Local .rbxl files work. For Team Create, switch networks (your phone's hotspot works).");
+        exit(0);
+    }
     setsid();
     int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     int nul = open("/dev/null", O_RDONLY);
@@ -497,10 +555,13 @@ static _Noreturn void launch_detached(const Config *c, const char *target, const
     // Feral GameMode, when installed: performance CPU governor and I/O priority while Studio runs.
     if (c->gamemode && is_exec("/usr/bin/gamemoderun")) argv[n++] = "/usr/bin/gamemoderun";
     argv[n++] = compat; argv[n++] = "run"; argv[n++] = (char *)target;
-    if (arg) argv[n++] = (char *)arg;
+    for (int i = 0; args && args[i] && n < 38; i++) argv[n++] = args[i];
     argv[n] = NULL;
     execv(argv[0], argv);
-    char *plain[] = {compat, "run", (char *)target, (char *)arg, NULL};
+    char *plain[48] = {compat, "run", (char *)target};
+    int m = 3;
+    for (int i = 0; args && args[i] && m < 46; i++) plain[m++] = args[i];
+    plain[m] = NULL;
     execv(compat, plain);
     _exit(127);
 }
@@ -610,36 +671,77 @@ static int cmd_studio(const char *uri) {
     }
     int n = write_fastflags();
     ensure_self_update();
+    char latest[96];
+    if (uri && studio_update_pending(latest, sizeof latest))
+        info("Roblox released a Studio update: it installs first (a minute or two), then your %s opens.",
+             g_open_file ? "place" : "link");
     set_launch_env(&c);
     char cap[16];
     if (c.fps_cap > 0) snprintf(cap, sizeof cap, "%d", c.fps_cap); else snprintf(cap, sizeof cap, "off");
     ok("Starting Roblox Studio · profile %s · fps cap %s · %d version(s) flagged", c.profile, cap, n);
-    launch_detached(&c, exe, uri);
+    g_check_network = 1;
+    // A place file has to be passed as Studio's own launch intent; a bare path
+    // is ignored and Studio just shows its start page.
+    char *args[6] = {NULL};
+    if (uri && g_open_file) { args[0] = "-task"; args[1] = "EditFile"; args[2] = "-localPlaceFile"; args[3] = (char *)uri; }
+    else if (uri) args[0] = (char *)uri;
+    launch_detached(&c, exe, args);
 }
 
+// Maps a Linux file to a path Studio (Windows) can open and save.
+//  · Desktop, Documents, Downloads, Music, Pictures, Videos are already linked
+//    into the Windows profile: use C:\users\<you>\Documents\... directly.
+//  · Anything else: link its *folder* into C:\SkidsOpen. Linking the folder,
+//    not the file, matters because Studio saves by writing a new file and
+//    renaming it over the old one, which would replace a file link with a
+//    copy and leave your real file unchanged.
 static int cmd_open(const char *file) {
-    char real[P], user[P], win[P * 2], rel[P];
+    char real[P], user[P], win[P * 2];
     if (!realpath(file, real)) die("Can't find %s", file);
     need_compat();
     if (prefix_user_dir(user)) die("Start Studio once first: restudio studio");
+    const char *uname = strrchr(user, '/') + 1;
     const char *home = getenv("HOME");
     size_t hl = home ? strlen(home) : 0;
-    if (home && !strncmp(real, home, hl) && real[hl] == '/') {
-        snprintf(rel, sizeof rel, "%s", real + hl + 1);
-    } else {
-        // Outside home: link it into the prefix so Windows can see it.
-        char link_dir[P], link_path[P];
-        path_of(link_dir, "runtime/pfx/drive_c/SkidsOpen"); mkdir_p(link_dir);
-        const char *base = strrchr(real, '/') + 1;
-        snprintf(link_path, sizeof link_path, "%s/%s", link_dir, base);
-        unlink(link_path);
-        if (symlink(real, link_path)) die("Can't link %s into Studio's drive", real);
-        snprintf(win, sizeof win, "C:\\SkidsOpen\\%s", base);
-        goto launch;
+    static const char *shared[] = {"Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos", NULL};
+    win[0] = 0;
+    for (int i = 0; home && shared[i] && !win[0]; i++) {
+        size_t sl = strlen(shared[i]);
+        char link[P], target[P];
+        snprintf(link, sizeof link, "%s/%s", user, shared[i]);
+        ssize_t n = readlink(link, target, sizeof target - 1);
+        if (n <= 0) continue;
+        target[n] = 0;
+        size_t tl = strlen(target);
+        // the profile folder must really point at ~/<Folder>, and the file be inside it
+        if (strncmp(target, home, hl) || strcmp(target + hl, "/") == 0 || strncmp(target + hl + 1, shared[i], sl)) continue;
+        if (!strncmp(real, target, tl) && real[tl] == '/')
+            snprintf(win, sizeof win, "C:\\users\\%s\\%s\\%s", uname, shared[i], real + tl + 1);
     }
-    snprintf(win, sizeof win, "C:\\users\\%s\\files\\%s", strrchr(user, '/') + 1, rel);
-    for (char *s = win; *s; s++) if (*s == '/') *s = '\\';
-launch:
+    if (!win[0]) {
+        char dir[P], link_dir[P], link_path[P];
+        snprintf(dir, sizeof dir, "%s", real);
+        char *slash = strrchr(dir, '/');
+        const char *base = slash + 1;
+        char name[P];
+        snprintf(name, sizeof name, "%s", real + (slash - dir) + 1);
+        *slash = 0;
+        if (!*dir) snprintf(dir, sizeof dir, "/");
+        // a stable, readable folder name: <folder>-<hash of its full path>
+        unsigned h = 2166136261u;
+        for (const char *c = dir; *c; c++) h = (h ^ (unsigned char)*c) * 16777619u;
+        const char *dbase = strrchr(dir, '/') ? strrchr(dir, '/') + 1 : dir;
+        char linkname[P];
+        snprintf(linkname, sizeof linkname, "%s-%08x", *dbase ? dbase : "root", h);
+        path_of(link_dir, "runtime/pfx/drive_c/SkidsOpen"); mkdir_p(link_dir);
+        snprintf(link_path, sizeof link_path, "%s/%s", link_dir, linkname);
+        unlink(link_path);
+        if (symlink(dir, link_path)) die("Can't link %s into Studio's drive", dir);
+        snprintf(win, sizeof win, "C:\\SkidsOpen\\%s\\%s", linkname, name);
+        (void)base;
+    }
+    for (char *c = win; *c; c++) if (*c == '/') *c = '\\';
+    g_open_file = 1;
     return cmd_studio(win);
 }
 
@@ -1046,6 +1148,10 @@ static int cmd_doctor(void) {
     if (sw && strstr(sw, "/swap/swapfile")) ok("Overflow swap file on (apps won't be force-closed as early)");
     else warn("No overflow swap: run 'restudio tune-system' once so Linux stops closing apps when memory runs out");
     free(sw);
+    int u = udp_works();
+    if (u == 1) ok("Network lets Team Create through (UDP works)");
+    else if (u == 0) warn("This network blocks UDP: Team Create places won't open here (local .rbxl files will)");
+    else info("Offline: can't check the network");
     if (tuning_level() >= TUNING_LEVEL) ok("Linux tuning is up to date");
     else if (tuning_level() > 0) warn("Newer Linux tuning available: run 'restudio tune-system'");
     char *ops = read_file("/sys/kernel/sched_ext/root/ops", NULL);
@@ -1086,6 +1192,75 @@ static int cmd_profile(const char *name) {
     return 0;
 }
 
+// ---------------------------------------------------------------- network check
+// Team Create (and playtesting with a server) talk to Roblox over UDP. Some
+// networks, school ones especially, block UDP while web traffic still works,
+// so Studio sits on "connecting" and then fails to open the place. One STUN
+// request (a single small UDP round trip) tells whether UDP gets out.
+static int stun_once(const char *host, const char *port, int timeout_ms) {
+    struct addrinfo hints = {0}, *ai = NULL;
+    hints.ai_family = AF_INET; hints.ai_socktype = SOCK_DGRAM;
+    if (getaddrinfo(host, port, &hints, &ai) || !ai) return -1; // no DNS: can't tell
+    int fd = socket(ai->ai_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int ok = 0;
+    if (fd >= 0) {
+        unsigned char req[20] = {0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42};
+        for (int i = 8; i < 20; i++) req[i] = (unsigned char)(rand() & 0xff);
+        if (sendto(fd, req, sizeof req, 0, ai->ai_addr, ai->ai_addrlen) == (ssize_t)sizeof req) {
+            struct pollfd pf = {fd, POLLIN, 0};
+            unsigned char buf[512];
+            if (poll(&pf, 1, timeout_ms) > 0 && recv(fd, buf, sizeof buf, 0) >= 20 && buf[0] == 0x01 && buf[1] == 0x01) ok = 1;
+        }
+        close(fd);
+    }
+    freeaddrinfo(ai);
+    return ok;
+}
+
+// 1 = UDP works, 0 = blocked, -1 = offline / unknown
+static int udp_works(void) {
+    srand((unsigned)time(NULL) ^ (unsigned)getpid());
+    int a = stun_once("stun.cloudflare.com", "3478", 1500);
+    if (a == 1) return 1;
+    int b = stun_once("stun.l.google.com", "19302", 1500);
+    if (b == 1) return 1;
+    return (a == -1 && b == -1) ? -1 : 0;
+}
+
+static int cmd_netcheck(void) {
+    int u = udp_works();
+    printf("udp=%d\n", u);
+    if (isatty(1)) {
+        if (u == 1) ok("This network lets Team Create through.");
+        else if (u == 0) warn("This network blocks UDP, which Team Create needs: shared places won't open here.\n"
+                              "  Local .rbxl files still open. For Team Create, use a different network (like your phone's hotspot).");
+        else warn("Offline, or DNS isn't working.");
+    }
+    return u == 1 ? 0 : 1;
+}
+
+// Did the last Studio session fail to open a place because it couldn't connect?
+static int last_open_failed_network(void) {
+    char user[P], logs[P], newest[P] = "";
+    time_t best = 0;
+    if (prefix_user_dir(user)) return 0;
+    snprintf(logs, sizeof logs, "%s/AppData/Local/Roblox/logs", user);
+    DIR *d = opendir(logs);
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        if (!strstr(e->d_name, "_Studio_")) continue;
+        char f[P]; struct stat st;
+        snprintf(f, sizeof f, "%s/%s", logs, e->d_name);
+        if (stat(f, &st) == 0 && st.st_mtime > best) { best = st.st_mtime; snprintf(newest, sizeof newest, "%s", f); }
+    }
+    if (d) closedir(d);
+    if (!*newest) return 0;
+    char *t = read_file(newest, NULL);
+    int failed = t && strstr(t, "Open Place failure") && strstr(t, "Connection error");
+    free(t);
+    return failed;
+}
+
 // ---------------------------------------------------------------- home window
 // Facts for the home window, one key=value per line.
 static int cmd_info(void) {
@@ -1111,12 +1286,12 @@ static int cmd_info(void) {
     printf("version=%s\nlayer_installed=%d\nlayer_release=%s\nstudio_installed=%d\nstudio_version=%s\n"
            "studio_running=%d\nprofile=%s\nmem_free_mb=%ld\nswap_free_mb=%ld\nmcp_enabled=%d\n"
            "root=%s\nconfig=%s/config\noverflow_swap=%d\nclaude_app_mb=%ld\nbrowser_mb=%ld\n"
-           "tuning=%d\ntuning_latest=%d\n",
+           "tuning=%d\ntuning_latest=%d\nlast_open_failed_network=%d\n",
            VERSION, is_exec(comp), r ? r : "", installed, installed && slash ? slash + 1 : "",
            studio_running(), c.profile, meminfo_kb("MemAvailable:") / 1024, meminfo_kb("SwapFree:") / 1024,
            mcp, g_root, g_conf_dir, has_overflow_swap(), app_mb("claude-desktop"),
            app_mb("chrome") + app_mb("firefox") + app_mb("Isolated Web") + app_mb("zen"),
-           tuning_level(), TUNING_LEVEL);
+           tuning_level(), TUNING_LEVEL, last_open_failed_network());
     free(r);
     return 0;
 }
@@ -1392,6 +1567,7 @@ int main(int argc, char **argv) {
     if (!strncmp(cmd, "roblox-studio", 13)) return cmd_studio(cmd);
     if (!strcmp(cmd, "home")) { open_home(); die("The home window isn't installed: run 'make install'."); }
     if (!strcmp(cmd, "info")) return cmd_info();
+    if (!strcmp(cmd, "netcheck")) return cmd_netcheck();
     if (!strcmp(cmd, "open")) { if (argc < 3) die("Usage: restudio open FILE.rbxl"); return cmd_open(argv[2]); }
     if (!strcmp(cmd, "install")) return cmd_install(argc > 2 && !strcmp(argv[2], "--download"));
     if (!strcmp(cmd, "update")) return cmd_install(1);

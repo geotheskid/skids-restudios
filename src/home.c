@@ -103,6 +103,30 @@ static void on_launch(GtkButton *b, gpointer data) {
     gtk_window_destroy(GTK_WINDOW(g_window)); // last window closed: the app exits
 }
 
+// Network chip: filled in by `restudio netcheck` running in the background.
+static GtkWidget *g_net;
+static void on_netcheck_done(GObject *src, GAsyncResult *res, gpointer data) {
+    char *out = NULL;
+    if (!g_subprocess_communicate_utf8_finish(G_SUBPROCESS(src), res, &out, NULL, NULL) || !g_net) { g_free(out); return; }
+    const char *text = "● Offline", *state = "warn";
+    if (out && strstr(out, "udp=1")) { text = "● Team Create OK"; state = "good"; }
+    else if (out && strstr(out, "udp=0")) {
+        text = "● Wi-Fi blocks Team Create"; state = "bad";
+        gtk_widget_set_tooltip_text(g_net, "This network blocks UDP, which Team Create uses. Local .rbxl files still open; "
+                                           "for shared places, switch networks (your phone's hotspot works).");
+    }
+    gtk_label_set_text(GTK_LABEL(g_net), text);
+    gtk_widget_remove_css_class(g_net, "warn");
+    gtk_widget_add_css_class(g_net, state);
+    g_free(out);
+}
+
+static void start_netcheck(void) {
+    GSubprocess *p = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL,
+                                      g_restudio, "netcheck", NULL);
+    if (p) { g_subprocess_communicate_utf8_async(p, NULL, NULL, on_netcheck_done, NULL); g_object_unref(p); }
+}
+
 static void on_fix(GtkButton *b, gpointer data) {
     const char *argv[] = {g_restudio, "tune-system", NULL};
     g_spawn_async(NULL, (char **)argv, NULL, G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
@@ -149,6 +173,13 @@ static GtkWidget *build_home(void) {
     g_mem = chip(mem, free_mb < 2300 ? "bad" : free_mb < 3000 ? "warn" : "good");
     gtk_box_append(GTK_BOX(chips), g_mem);
     gtk_box_append(GTK_BOX(box), chips);
+    // Second row: network, checked in the background.
+    GtkWidget *chips2 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_widget_set_halign(chips2, GTK_ALIGN_CENTER);
+    g_net = chip("● Checking network…", "warn");
+    gtk_box_append(GTK_BOX(chips2), g_net);
+    gtk_box_append(GTK_BOX(box), chips2);
+    start_netcheck();
 
     // Launch
     GtkWidget *launch = gtk_button_new_with_label(installed ? "Launch Studio" : "Install & Launch Studio");
@@ -170,6 +201,8 @@ static GtkWidget *build_home(void) {
         snprintf(status, sizeof status, "Low memory: your browser is using %.1f GB. Close it so places can load.", browser_mb / 1024.0);
     else if (tight)
         snprintf(status, sizeof status, "Low memory: close other apps so places can load.");
+    else if (!strcmp(info("last_open_failed_network"), "1"))
+        snprintf(status, sizeof status, "Last time your place couldn't connect to Roblox. Check the network chip below.");
     g_status = label(status, tight ? "warning" : "note");
     gtk_label_set_wrap(GTK_LABEL(g_status), TRUE);
     gtk_label_set_max_width_chars(GTK_LABEL(g_status), 40);

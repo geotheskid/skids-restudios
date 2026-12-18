@@ -54,7 +54,7 @@ Opening the app shows a small **home window** with three tabs:
 
 * **Logo and app menu entry**, plus the right-click actions **Memory use**, **Force close Studio** and **Settings**.
 * **Roblox sign-in links** (`roblox-studio-auth:`) and **"Edit in Studio" buttons** on roblox.com open in ReStudios.
-* **`.rbxl`, `.rbxlx`, `.rbxm` files** open in ReStudios from your file manager.
+* **`.rbxl`, `.rbxlx`, `.rbxm` files** open in ReStudios from your file manager. They're passed to Studio as its own launch intent (`-task EditFile -localPlaceFile`), so the place itself opens, not just the start page. Files in Desktop, Documents or Downloads use their real Windows path. A file anywhere else has its folder linked into `C:\SkidsOpen`, so Studio's saves land in your real folder.
 * **Notifications** when started from the menu: starting, a memory warning, or "Linux closed Studio last time".
 * Undo with `restudio integrate --remove`.
 
@@ -83,6 +83,18 @@ ReStudios deals with it in layers:
 
 The biggest single win is still **closing the Claude desktop app (about 1 GB) and using Claude Code in a terminal**, which does the same MCP work.
 
+## "My place won't open" (networks that block Team Create)
+
+Team Create and shared places connect to Roblox over **UDP**. Some networks, school Wi-Fi especially, block UDP while websites still work. Studio then spins on "connecting" and gives up with `Open Place failure: Connection error`.
+
+ReStudios checks this for you, using a single STUN round trip that takes about 1 second:
+
+* the home window shows **Team Create OK** or **Wi-Fi blocks Team Create**
+* launching Studio on a blocked network shows a notification
+* `restudio netcheck` and `restudio doctor` report it
+
+On a blocked network, local `.rbxl` files still open and save. For shared places, use a network that allows it, such as your phone's hotspot. ReStudios doesn't get around network blocks.
+
 ## Connect Claude (MCP)
 
 ```bash
@@ -105,6 +117,7 @@ restudio open FILE.rbxl  open a place file
 restudio stop            force-close Studio if it hangs
 restudio status          memory use of Studio, its panels, MCP and Claude (RAM + swap)
 restudio doctor          check your setup
+restudio netcheck        does this network let Team Create through?
 restudio profile [NAME]  potato | low | normal
 restudio mcp-setup       connect Claude Code to Studio (one time)
 restudio tune-system     stop Linux closing apps when memory runs out (one time, sudo)
