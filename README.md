@@ -172,6 +172,18 @@ hl.window_rule({
 })
 ```
 
+### Studio's maximize button does nothing
+
+Hyprland's default config ignores maximize requests from every app (a rule named `suppress-maximize-events`). Leave Studio out of it so its button works:
+
+```lua
+hl.window_rule({
+    name  = "suppress-maximize-events",
+    match = { class = "negative:^(robloxstudiobeta\\.exe)$" },
+    suppress_event = "maximize",
+})
+```
+
 ### A panel has no close button (MCP, Output, Properties…)
 
 Hyprland doesn't draw title bars. Studio's main window draws its own, but a panel you pop out of it (like the MCP panel) relies on the window manager for its ✕, so it has none. To close it, click inside the panel and press your close-window key (`Super + Q` in the default config). Only that panel closes; Studio stays open. To bring a panel back, use Studio's View tab.
