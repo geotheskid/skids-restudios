@@ -172,6 +172,10 @@ hl.window_rule({
 })
 ```
 
+### A panel has no close button (MCP, Output, Properties…)
+
+Hyprland doesn't draw title bars. Studio's main window draws its own, but a panel you pop out of it (like the MCP panel) relies on the window manager for its ✕, so it has none. To close it, click inside the panel and press your close-window key (`Super + Q` in the default config). Only that panel closes; Studio stays open. To bring a panel back, use Studio's View tab.
+
 ## Where things live
 
 * `~/.local/bin/restudio`: the program
