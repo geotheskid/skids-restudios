@@ -40,7 +40,7 @@
 
 #include "icon_svg.h"
 
-#define VERSION "2.2.0"
+#define VERSION "2.3.0"
 #define APP_NAME "#1 Skids ReStudios"
 #define APP_ID "skids-restudios"
 #define P PATH_MAX
@@ -554,6 +554,15 @@ static long app_mb(const char *comm_prefix) {
     return kb / 1024;
 }
 
+// 0 = never tuned, 1 = first version (swap + hotspot fix), 2 = current.
+#define TUNING_LEVEL 2
+static int tuning_level(void) {
+    char *t = read_file("/etc/sysctl.d/90-skids-restudios.conf", NULL);
+    int lvl = !t ? 0 : strstr(t, "tuning 2") ? 2 : 1;
+    free(t);
+    return lvl;
+}
+
 static int has_overflow_swap(void) {
     char *t = read_file("/proc/swaps", NULL);
     int yes = t && strstr(t, "/swap/swapfile");
@@ -566,6 +575,7 @@ static int has_overflow_swap(void) {
 static void memory_preflight(void) {
     long free_mb = (meminfo_kb("MemAvailable:") + meminfo_kb("SwapFree:")) / 1024;
     if (!has_overflow_swap()) warn("Run 'restudio tune-system' once (or press Fix crashes in the app): it stops Linux closing Studio while places load.");
+    else if (tuning_level() < TUNING_LEVEL) info("New Linux tuning is available: run 'restudio tune-system' (or use the button in the app).");
     if (free_mb >= 2300) return;
     warn("Only %ld MB of memory left (RAM + swap). Loading a place needs about 2200 MB.", free_mb);
     if (proc_named("chrome") || proc_named("firefox")) warn("Close your web browser, or Linux will force-close it (that's what closes all your tabs).");
@@ -1036,6 +1046,10 @@ static int cmd_doctor(void) {
     if (sw && strstr(sw, "/swap/swapfile")) ok("Overflow swap file on (apps won't be force-closed as early)");
     else warn("No overflow swap: run 'restudio tune-system' once so Linux stops closing apps when memory runs out");
     free(sw);
+    if (tuning_level() >= TUNING_LEVEL) ok("Linux tuning is up to date");
+    else if (tuning_level() > 0) warn("Newer Linux tuning available: run 'restudio tune-system'");
+    char *ops = read_file("/sys/kernel/sched_ext/root/ops", NULL);
+    if (ops) { trim(ops); ok("CPU scheduler: %s", ops); free(ops); }
     if (is_exec("/usr/bin/gamemoderun")) ok("GameMode installed (used while Studio runs)");
     else info("Optional: install 'gamemode' for a faster CPU while Studio runs");
     char de[P]; snprintf(de, sizeof de, "%s/.local/share/applications/" APP_ID ".desktop", getenv("HOME"));
@@ -1096,11 +1110,13 @@ static int cmd_info(void) {
     const char *slash = strrchr(dir, '/');
     printf("version=%s\nlayer_installed=%d\nlayer_release=%s\nstudio_installed=%d\nstudio_version=%s\n"
            "studio_running=%d\nprofile=%s\nmem_free_mb=%ld\nswap_free_mb=%ld\nmcp_enabled=%d\n"
-           "root=%s\nconfig=%s/config\noverflow_swap=%d\nclaude_app_mb=%ld\nbrowser_mb=%ld\n",
+           "root=%s\nconfig=%s/config\noverflow_swap=%d\nclaude_app_mb=%ld\nbrowser_mb=%ld\n"
+           "tuning=%d\ntuning_latest=%d\n",
            VERSION, is_exec(comp), r ? r : "", installed, installed && slash ? slash + 1 : "",
            studio_running(), c.profile, meminfo_kb("MemAvailable:") / 1024, meminfo_kb("SwapFree:") / 1024,
            mcp, g_root, g_conf_dir, has_overflow_swap(), app_mb("claude-desktop"),
-           app_mb("chrome") + app_mb("firefox") + app_mb("Isolated Web") + app_mb("zen"));
+           app_mb("chrome") + app_mb("firefox") + app_mb("Isolated Web") + app_mb("zen"),
+           tuning_level(), TUNING_LEVEL);
     free(r);
     return 0;
 }
@@ -1231,6 +1247,7 @@ static int cmd_tune_system(int undo, const char *size) {
     for (char *c = gb; *c; c++) if (!isdigit((unsigned char)*c) && !(c[1] == 0 && (*c == 'G' || *c == 'g'))) die("Size looks like 4G or 6G.");
     const char *script_add =
         "set -e\n"
+        "# 1. Overflow swap behind zram\n"
         "fs=$(findmnt -no FSTYPE /)\n"
         "if swapon --show=NAME --noheadings | grep -qx /swap/swapfile; then :; elif [ \"$fs\" = btrfs ]; then\n"
         "  [ -d /swap ] || btrfs subvolume create /swap\n"
@@ -1241,32 +1258,59 @@ static int cmd_tune_system(int undo, const char *size) {
         "fi\n"
         "swapon --show=NAME --noheadings | grep -qx /swap/swapfile || swapon -p 10 /swap/swapfile\n"
         "grep -q '^/swap/swapfile ' /etc/fstab || echo '/swap/swapfile none swap defaults,pri=10 0 0' >> /etc/fstab\n"
-        "printf 'net.ipv4.tcp_mtu_probing = 1\\n' > /etc/sysctl.d/90-skids-restudios.conf\n"
+        "# 2. Kernel settings: hotspot fix, earlier background reclaim\n"
+        "printf '# #1 Skids ReStudios tuning 2\\nnet.ipv4.tcp_mtu_probing = 1\\nvm.watermark_scale_factor = 125\\n' > /etc/sysctl.d/90-skids-restudios.conf\n"
         "sysctl -q -p /etc/sysctl.d/90-skids-restudios.conf\n"
-        "echo 'Done.'; swapon --show\n";
+        "# 3. Huge pages only for programs that ask for them\n"
+        "printf 'w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise\\n' > /etc/tmpfiles.d/skids-restudios.conf\n"
+        "echo madvise > /sys/kernel/mm/transparent_hugepage/enabled || true\n"
+        "# 4. ananicy: give the layer's wineserver the boost Wine's normally gets\n"
+        "if [ -d /etc/ananicy.d ]; then\n"
+        "  printf '# #1 Skids ReStudios: the layer renames wineserver\\n{ \"name\": \"tuxblox-server\", \"type\": \"LowLatency_RT\" }\\n' > /etc/ananicy.d/skids-restudios.rules\n"
+        "  systemctl try-restart ananicy-cpp.service 2>/dev/null || true\n"
+        "fi\n"
+        "# 5. LAVD CPU scheduler (only if installed and not configured by you)\n"
+        "if [ -x /usr/bin/scx_loader ] && [ -x /usr/bin/scx_lavd ] && [ ! -f /etc/scx_loader.toml ]; then\n"
+        "  printf '# Written by #1 Skids ReStudios (restudio tune-system --undo removes it)\\ndefault_sched = \"scx_lavd\"\\ndefault_mode = \"Auto\"\\n' > /etc/scx_loader.toml\n"
+        "  systemctl enable scx_loader.service >/dev/null 2>&1\n"
+        "  systemctl restart scx_loader.service\n"
+        "fi\n"
+        "echo 'Done.'; swapon --show\n"
+        "[ -r /sys/kernel/sched_ext/root/ops ] && echo \"CPU scheduler: $(cat /sys/kernel/sched_ext/root/ops)\" || true\n";
     const char *script_undo =
         "set -e\n"
         "swapoff /swap/swapfile 2>/dev/null || true\n"
         "sed -i '\\#^/swap/swapfile #d' /etc/fstab\n"
         "rm -f /swap/swapfile\n"
         "if [ \"$(findmnt -no FSTYPE /)\" = btrfs ] && [ -d /swap ]; then btrfs subvolume delete /swap; else rmdir /swap 2>/dev/null || true; fi\n"
-        "rm -f /etc/sysctl.d/90-skids-restudios.conf; sysctl -q -w net.ipv4.tcp_mtu_probing=0\n"
+        "rm -f /etc/sysctl.d/90-skids-restudios.conf\n"
+        "sysctl -q -w net.ipv4.tcp_mtu_probing=0 vm.watermark_scale_factor=10\n"
+        "rm -f /etc/tmpfiles.d/skids-restudios.conf\n"
+        "echo always > /sys/kernel/mm/transparent_hugepage/enabled || true\n"
+        "if [ -f /etc/ananicy.d/skids-restudios.rules ]; then rm -f /etc/ananicy.d/skids-restudios.rules; systemctl try-restart ananicy-cpp.service 2>/dev/null || true; fi\n"
+        "if grep -qs 'Skids ReStudios' /etc/scx_loader.toml; then\n"
+        "  rm -f /etc/scx_loader.toml\n"
+        "  systemctl disable --now scx_loader.service >/dev/null 2>&1 || true\n"
+        "fi\n"
         "echo 'Removed.'; swapon --show\n";
     if (undo) {
-        printf("This removes the overflow swap file /swap/swapfile, its /etc/fstab line,\n"
-               "and the network fix in /etc/sysctl.d/90-skids-restudios.conf.\n");
+        printf("This undoes everything 'restudio tune-system' set up: the overflow swap file,\n"
+               "the kernel settings, the huge-pages setting, the ananicy rule and the LAVD\n"
+               "scheduler (only if ReStudios turned it on).\n");
     } else {
         long avail = 0;
         char *df[] = {"sh", "-c", "df -Pk / | awk 'NR==2{print $4}'", NULL};
         char out[P]; path_of(out, "cache/df.txt"); mkdir_p(g_root); { char c2[P]; path_of(c2, "cache"); mkdir_p(c2); }
         if (run(df, out) == 0) { char *t = read_file(out, NULL); if (t) { avail = atol(t) / 1024 / 1024; free(t); } }
-        printf("This makes Linux stop closing apps when memory runs out:\n\n"
-               "  · creates a %s swap file at /swap/swapfile (a btrfs subvolume if / is btrfs)\n"
-               "  · turns it on with LOW priority, so zram is still used first and the disk\n"
-               "    only catches overflow\n"
-               "  · adds one line to /etc/fstab so it stays after reboot\n"
-               "  · turns on TCP MTU probing, so Studio doesn't hang on phone hotspots\n"
-               "    that drop large packets\n\n"
+        printf("This tunes Linux for Studio on a low-memory laptop:\n\n"
+               "  · a %s overflow swap file at /swap/swapfile, used only after zram is full,\n"
+               "    so Linux stops closing apps when memory runs out (skipped if present)\n"
+               "  · TCP MTU probing, so Studio doesn't hang on phone hotspots\n"
+               "  · earlier background memory reclaim (fewer freezes when RAM fills up)\n"
+               "  · huge pages only for programs that ask for them (less wasted memory)\n"
+               "  · ananicy: Studio's wineserver gets the priority boost Wine's normally has\n"
+               "  · the LAVD CPU scheduler, which keeps Studio and typing smooth when both\n"
+               "    cores are busy (only if installed and you haven't set one up)\n\n"
                "Free disk space on /: %ld GB. Undo any time: restudio tune-system --undo\n"
                "It needs your password (sudo).\n", gb, avail);
     }

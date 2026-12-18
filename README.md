@@ -71,6 +71,13 @@ ReStudios deals with it in layers:
 3. **Less video memory.** On laptops without a graphics card, "video memory" is ordinary RAM. Studio was told it had 1.5 GB and sized its texture caches to fill it. The potato profile now reports 512 MB (low: 768 MB), so Studio budgets for what you actually have. Change it with `vram_mb`.
 4. **Fix crashes** (a button in the app, or `restudio tune-system`; one time, asks for your password) adds a low-priority swap file on disk *behind* zram. zram is still used first, and the disk only catches overflow, so swap rarely reaches 90% and the guard rarely needs to close anything. Undo with `restudio tune-system --undo`.
    It also turns on TCP MTU probing. Phone hotspots often drop full-size packets, which made Studio's requests (like joining Team Create) hang for 2 minutes at a time.
+   Since 2.3 it also:
+   * starts the **LAVD CPU scheduler** (sched_ext) when it's installed and you haven't set one up. It keeps the viewport, typing and the mouse smooth when both cores are busy, for example Studio plus Claude.
+   * makes ananicy give Studio's wineserver the priority boost Wine's normally gets. The layer renames it `tuxblox-server`, so the stock rule missed it.
+   * starts **background memory reclaim earlier** (`vm.watermark_scale_factor = 125`), so apps freeze less when RAM fills up.
+   * uses **huge pages only for programs that ask for them**, so less memory is wasted.
+
+   If you ran an older version, the app shows **Speed up Linux** to apply the new parts. `--undo` removes everything, including the scheduler, but only if ReStudios turned it on.
 5. **The home window says what's in the way**, for example "the Claude app is using 1.2 GB", before you press Launch.
 6. **After a kill, the next start says so**, so it's never a mystery.
 

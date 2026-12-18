@@ -177,8 +177,13 @@ static GtkWidget *build_home(void) {
     gtk_box_append(GTK_BOX(box), g_status);
 
     // Without overflow swap, Linux closes Studio while big places load.
-    if (strcmp(info("overflow_swap"), "1")) {
-        GtkWidget *fix = gtk_button_new_with_label("Fix crashes (one time, asks for your password)");
+    // Without overflow swap Linux closes Studio while big places load; a
+    // tuning older than this version's is offered as an update.
+    int no_swap = strcmp(info("overflow_swap"), "1") != 0;
+    int outdated = atoi(info("tuning")) < atoi(info("tuning_latest"));
+    if (no_swap || outdated) {
+        GtkWidget *fix = gtk_button_new_with_label(no_swap ? "Fix crashes (one time, asks for your password)"
+                                                           : "Speed up Linux (new tuning, asks for your password)");
         gtk_widget_add_css_class(fix, "soft");
         gtk_widget_add_css_class(fix, "fix");
         gtk_widget_set_halign(fix, GTK_ALIGN_CENTER);
