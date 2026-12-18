@@ -40,7 +40,7 @@
 
 #include "icon_svg.h"
 
-#define VERSION "2.1.0"
+#define VERSION "2.2.0"
 #define APP_NAME "#1 Skids ReStudios"
 #define APP_ID "skids-restudios"
 #define P PATH_MAX
@@ -171,7 +171,7 @@ static const char *json_str(const char *text, const char *key, char *out, size_t
 // ---------------------------------------------------------------- config
 typedef struct {
     char profile[32];
-    int fps_cap, vsync, parallel_shaders, webview_gpu, quiet_logs, gamemode, priority, protect_studio, home;
+    int fps_cap, vsync, parallel_shaders, webview_gpu, quiet_logs, gamemode, priority, protect_studio, home, vram_mb;
 } Config;
 
 static const char *k_potato_flags =
@@ -211,15 +211,20 @@ static const char *k_default_conf =
     "# gamemode = 1            # 1 = use Feral GameMode when it's installed\n"
     "# protect_studio = 1      # 1 = when memory runs out, Linux closes other apps before Studio\n"
     "# home = 1                # 1 = the app opens the home window first, 0 = straight into Studio\n"
+    "# vram_mb = 512           # video memory Studio may use (0 = all it wants). Less = fewer crashes\n"
     "#\n"
     "# Your own FastFlags: create flags.json next to this file, e.g.\n"
     "#   { \"DFIntTaskSchedulerTargetFps\": \"60\" }\n"
     "# It replaces the profile's FastFlags completely.\n";
 
 static void apply_profile(Config *c) {
-    if (!strcmp(c->profile, "low")) { c->fps_cap = 45; c->vsync = 1; c->parallel_shaders = 0; c->webview_gpu = 1; }
-    else if (!strcmp(c->profile, "normal")) { c->fps_cap = 0; c->vsync = 1; c->parallel_shaders = 1; c->webview_gpu = 1; }
-    else { snprintf(c->profile, sizeof c->profile, "potato"); c->fps_cap = 30; c->vsync = 1; c->parallel_shaders = 0; c->webview_gpu = 0; }
+    // vram_mb: the video memory Studio is told it has. On laptops without a
+    // graphics card that "video memory" is ordinary RAM, and Studio sizes its
+    // texture caches to fit it (1.5 GB by default), which is what runs a 4 GB
+    // laptop out of memory while a place loads.
+    if (!strcmp(c->profile, "low")) { c->fps_cap = 45; c->vsync = 1; c->parallel_shaders = 0; c->webview_gpu = 1; c->vram_mb = 768; }
+    else if (!strcmp(c->profile, "normal")) { c->fps_cap = 0; c->vsync = 1; c->parallel_shaders = 1; c->webview_gpu = 1; c->vram_mb = 0; }
+    else { snprintf(c->profile, sizeof c->profile, "potato"); c->fps_cap = 30; c->vsync = 1; c->parallel_shaders = 0; c->webview_gpu = 0; c->vram_mb = 512; }
     c->quiet_logs = 1; c->gamemode = 1; c->priority = 1; c->protect_studio = 1; c->home = 1;
 }
 
@@ -244,6 +249,7 @@ static void load_config(Config *c) {
             if (pass == 0) { if (!strcmp(k, "profile")) snprintf(c->profile, sizeof c->profile, "%s", v); continue; }
             int n = atoi(v);
             if (!strcmp(k, "fps_cap")) c->fps_cap = n;
+            else if (!strcmp(k, "vram_mb")) c->vram_mb = n;
             else if (!strcmp(k, "vsync")) c->vsync = n;
             else if (!strcmp(k, "parallel_shaders")) c->parallel_shaders = n;
             else if (!strcmp(k, "webview_gpu")) c->webview_gpu = n;
@@ -320,9 +326,13 @@ static void set_launch_env(const Config *c) {
     char v[P];
     path_of(v, "runtime"); setenv("TUXBLOX_PREFIX", v, 1);
     path_of(v, "logs"); mkdir_p(v); setenv("TUXBLOX_LOG_DIR", v, 1);
-    snprintf(v, sizeof v, "dxgi.enableDummyCompositionSwapchain=True%s%s",
+    char vram[96] = "";
+    if (c->vram_mb > 0)
+        snprintf(vram, sizeof vram, ";dxgi.maxDeviceMemory=%d;dxgi.maxSharedMemory=%d;dxgi.maxFrameLatency=1",
+                 c->vram_mb, c->vram_mb);
+    snprintf(v, sizeof v, "dxgi.enableDummyCompositionSwapchain=True%s%s%s",
              c->vsync ? ";dxgi.syncInterval=1" : "",
-             c->parallel_shaders ? "" : ";dxvk.numCompilerThreads=1");
+             c->parallel_shaders ? "" : ";dxvk.numCompilerThreads=1", vram);
     setenv("DXVK_CONFIG", v, 1);
     setenv("TUXBLOX_WEBVIEW_GPU", c->webview_gpu ? "1" : "0", 1);
     setenv("TUXBLOX_FLAGS_CHANNEL", "stable", 1);
@@ -520,12 +530,44 @@ static int proc_named(const char *prefix) {
     return found;
 }
 
-// Studio needs roughly 1.2 GB (RAM + swap). Warn when that won't fit, because
-// then Linux's out-of-memory guard starts force-closing whole apps.
+// Memory the Claude desktop app (or a browser) holds, RAM + swap, in MB.
+static long app_mb(const char *comm_prefix) {
+    DIR *d = opendir("/proc");
+    struct dirent *e; long kb = 0;
+    while (d && (e = readdir(d))) {
+        if (!isdigit((unsigned char)e->d_name[0])) continue;
+        char p[64], comm[64] = {0};
+        snprintf(p, sizeof p, "/proc/%s/comm", e->d_name);
+        FILE *f = fopen(p, "r");
+        if (!f) continue;
+        if (fgets(comm, sizeof comm, f) && !strncmp(comm, comm_prefix, strlen(comm_prefix))) {
+            char st[64], line[256];
+            snprintf(st, sizeof st, "/proc/%s/status", e->d_name);
+            FILE *g = fopen(st, "r");
+            while (g && fgets(line, sizeof line, g))
+                if (!strncmp(line, "VmRSS:", 6) || !strncmp(line, "VmSwap:", 7)) kb += atol(strchr(line, ':') + 1);
+            if (g) fclose(g);
+        }
+        fclose(f);
+    }
+    if (d) closedir(d);
+    return kb / 1024;
+}
+
+static int has_overflow_swap(void) {
+    char *t = read_file("/proc/swaps", NULL);
+    int yes = t && strstr(t, "/swap/swapfile");
+    free(t);
+    return yes;
+}
+
+// Studio peaks around 2.2 GB (RAM + swap) while a place loads. Warn when that
+// won't fit, because then Linux's out-of-memory guard force-closes whole apps.
 static void memory_preflight(void) {
     long free_mb = (meminfo_kb("MemAvailable:") + meminfo_kb("SwapFree:")) / 1024;
-    if (free_mb >= 1500) return;
-    warn("Only %ld MB of memory left (RAM + swap). Studio needs about 1200 MB.", free_mb);
+    if (!has_overflow_swap()) warn("Run 'restudio tune-system' once (or press Fix crashes in the app): it stops Linux closing Studio while places load.");
+    if (free_mb >= 2300) return;
+    warn("Only %ld MB of memory left (RAM + swap). Loading a place needs about 2200 MB.", free_mb);
     if (proc_named("chrome") || proc_named("firefox")) warn("Close your web browser, or Linux will force-close it (that's what closes all your tabs).");
     if (proc_named("claude-desktop") || proc_named("claude-deskto")) warn("The Claude desktop app uses ~1 GB. Claude Code in a terminal does the same MCP work with far less.");
 }
@@ -1054,10 +1096,11 @@ static int cmd_info(void) {
     const char *slash = strrchr(dir, '/');
     printf("version=%s\nlayer_installed=%d\nlayer_release=%s\nstudio_installed=%d\nstudio_version=%s\n"
            "studio_running=%d\nprofile=%s\nmem_free_mb=%ld\nswap_free_mb=%ld\nmcp_enabled=%d\n"
-           "root=%s\nconfig=%s/config\n",
+           "root=%s\nconfig=%s/config\noverflow_swap=%d\nclaude_app_mb=%ld\nbrowser_mb=%ld\n",
            VERSION, is_exec(comp), r ? r : "", installed, installed && slash ? slash + 1 : "",
            studio_running(), c.profile, meminfo_kb("MemAvailable:") / 1024, meminfo_kb("SwapFree:") / 1024,
-           mcp, g_root, g_conf_dir);
+           mcp, g_root, g_conf_dir, has_overflow_swap(), app_mb("claude-desktop"),
+           app_mb("chrome") + app_mb("firefox") + app_mb("Isolated Web") + app_mb("zen"));
     free(r);
     return 0;
 }
@@ -1069,7 +1112,8 @@ static int open_home(void) {
     char *sl = strrchr(home, '/');
     if (!sl) return -1;
     snprintf(sl + 1, sizeof home - (size_t)(sl + 1 - home), "restudio-home");
-    if (!is_exec(home) || (!getenv("WAYLAND_DISPLAY") && !getenv("DISPLAY"))) return -1;
+    const char *w = getenv("WAYLAND_DISPLAY"), *x = getenv("DISPLAY");
+    if (!is_exec(home) || (!(w && *w) && !(x && *x))) return -1;
     char *argv[] = {home, NULL};
     execv(home, argv);
     return -1;
@@ -1167,24 +1211,38 @@ static int cmd_integrate(int remove) {
 // Adds a low-priority swap file on disk as overflow behind zram. Linux's
 // out-of-memory guard closes apps when swap is 90% full; with overflow space
 // it rarely gets there, so Studio, your browser and Claude stop being closed.
+static int g_pause;
 static int cmd_tune_system(int undo, const char *size) {
-    if (!isatty(0)) die("Run this in a terminal: restudio tune-system");
+    if (!isatty(0)) {
+        // Started from the app: reopen in a terminal, which can ask for the password.
+        const char *terms[] = {"kitty", "alacritty", "foot", "konsole", "gnome-terminal", "xterm", NULL};
+        for (int i = 0; terms[i]; i++) {
+            char t[P];
+            snprintf(t, sizeof t, "/usr/bin/%s", terms[i]);
+            if (!is_exec(t)) continue;
+            char *argv[] = {t, "-e", g_self, "tune-system", undo ? "--undo" : (char *)(size ? size : "4G"), "--pause", NULL};
+            if (!strcmp(terms[i], "gnome-terminal")) argv[1] = "--";
+            execv(t, argv);
+        }
+        die("Open a terminal and run: restudio tune-system");
+    }
     char gb[16];
     snprintf(gb, sizeof gb, "%s", size && *size ? size : "4G");
     for (char *c = gb; *c; c++) if (!isdigit((unsigned char)*c) && !(c[1] == 0 && (*c == 'G' || *c == 'g'))) die("Size looks like 4G or 6G.");
     const char *script_add =
         "set -e\n"
-        "if swapon --show=NAME --noheadings | grep -qx /swap/swapfile; then echo 'Already set up.'; exit 0; fi\n"
         "fs=$(findmnt -no FSTYPE /)\n"
-        "if [ \"$fs\" = btrfs ]; then\n"
+        "if swapon --show=NAME --noheadings | grep -qx /swap/swapfile; then :; elif [ \"$fs\" = btrfs ]; then\n"
         "  [ -d /swap ] || btrfs subvolume create /swap\n"
         "  [ -f /swap/swapfile ] || btrfs filesystem mkswapfile --size \"$1\" /swap/swapfile\n"
         "else\n"
         "  mkdir -p /swap\n"
         "  if [ ! -f /swap/swapfile ]; then fallocate -l \"$1\" /swap/swapfile; chmod 600 /swap/swapfile; mkswap /swap/swapfile; fi\n"
         "fi\n"
-        "swapon -p 10 /swap/swapfile\n"
+        "swapon --show=NAME --noheadings | grep -qx /swap/swapfile || swapon -p 10 /swap/swapfile\n"
         "grep -q '^/swap/swapfile ' /etc/fstab || echo '/swap/swapfile none swap defaults,pri=10 0 0' >> /etc/fstab\n"
+        "printf 'net.ipv4.tcp_mtu_probing = 1\\n' > /etc/sysctl.d/90-skids-restudios.conf\n"
+        "sysctl -q -p /etc/sysctl.d/90-skids-restudios.conf\n"
         "echo 'Done.'; swapon --show\n";
     const char *script_undo =
         "set -e\n"
@@ -1192,9 +1250,11 @@ static int cmd_tune_system(int undo, const char *size) {
         "sed -i '\\#^/swap/swapfile #d' /etc/fstab\n"
         "rm -f /swap/swapfile\n"
         "if [ \"$(findmnt -no FSTYPE /)\" = btrfs ] && [ -d /swap ]; then btrfs subvolume delete /swap; else rmdir /swap 2>/dev/null || true; fi\n"
+        "rm -f /etc/sysctl.d/90-skids-restudios.conf; sysctl -q -w net.ipv4.tcp_mtu_probing=0\n"
         "echo 'Removed.'; swapon --show\n";
     if (undo) {
-        printf("This removes the overflow swap file /swap/swapfile and its /etc/fstab line.\n");
+        printf("This removes the overflow swap file /swap/swapfile, its /etc/fstab line,\n"
+               "and the network fix in /etc/sysctl.d/90-skids-restudios.conf.\n");
     } else {
         long avail = 0;
         char *df[] = {"sh", "-c", "df -Pk / | awk 'NR==2{print $4}'", NULL};
@@ -1204,18 +1264,25 @@ static int cmd_tune_system(int undo, const char *size) {
                "  · creates a %s swap file at /swap/swapfile (a btrfs subvolume if / is btrfs)\n"
                "  · turns it on with LOW priority, so zram is still used first and the disk\n"
                "    only catches overflow\n"
-               "  · adds one line to /etc/fstab so it stays after reboot\n\n"
+               "  · adds one line to /etc/fstab so it stays after reboot\n"
+               "  · turns on TCP MTU probing, so Studio doesn't hang on phone hotspots\n"
+               "    that drop large packets\n\n"
                "Free disk space on /: %ld GB. Undo any time: restudio tune-system --undo\n"
                "It needs your password (sudo).\n", gb, avail);
     }
     printf("\nContinue? [y/N] ");
     fflush(stdout);
     char ans[8] = {0};
-    if (!fgets(ans, sizeof ans, stdin) || (ans[0] != 'y' && ans[0] != 'Y')) { printf("Nothing changed.\n"); return 0; }
-    char *argv[] = {"sudo", "sh", "-c", (char *)(undo ? script_undo : script_add), "restudio-tune", gb, NULL};
-    int rc = run(argv, NULL);
-    if (rc) die("Something went wrong (exit %d). Nothing else was changed.", rc);
-    return 0;
+    int rc = 0;
+    if (!fgets(ans, sizeof ans, stdin) || (ans[0] != 'y' && ans[0] != 'Y')) printf("Nothing changed.\n");
+    else {
+        char *argv[] = {"sudo", "sh", "-c", (char *)(undo ? script_undo : script_add), "restudio-tune", gb, NULL};
+        rc = run(argv, NULL);
+        if (rc) printf("Something went wrong (exit %d).\n", rc);
+        else if (!undo) ok("Done. Linux now has room to load your places.");
+    }
+    if (g_pause) { printf("\nPress Enter to close."); fflush(stdout); char x[8]; if (!fgets(x, sizeof x, stdin)) {} }
+    return rc;
 }
 
 static void usage(void) {
@@ -1292,8 +1359,13 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "profile")) return cmd_profile(argc > 2 ? argv[2] : NULL);
     if (!strcmp(cmd, "integrate") || !strcmp(cmd, "desktop")) return cmd_integrate(argc > 2 && !strcmp(argv[2], "--remove"));
     if (!strcmp(cmd, "tune-system")) {
-        int undo = argc > 2 && !strcmp(argv[2], "--undo");
-        return cmd_tune_system(undo, undo ? NULL : (argc > 2 ? argv[2] : NULL));
+        int undo = 0; const char *size = NULL;
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "--undo")) undo = 1;
+            else if (!strcmp(argv[i], "--pause")) g_pause = 1;
+            else size = argv[i];
+        }
+        return cmd_tune_system(undo, undo ? NULL : size);
     }
     if (!strcmp(cmd, "--version") || !strcmp(cmd, "version")) { printf("%s\n", VERSION); return 0; }
     usage();

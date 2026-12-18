@@ -62,13 +62,17 @@ Opening the app shows a small **home window** with three tabs:
 
 On a 4 GB laptop Studio rarely crashes by itself. What happens is that **Linux's out-of-memory guard (`systemd-oomd`) force-closes the app using the most swap once swap is 90% full**. That can be your browser (every tab closes at once), the Claude app, or Studio.
 
-ReStudios 2.0 deals with it in layers:
+The worst moment is **loading a place**: Studio peaks around **2.2 GB** (RAM + swap) while it loads the place and its ~45 built-in plugins. If it doesn't fit, Studio is closed before the place appears.
+
+ReStudios deals with it in layers:
 
 1. **Studio is its own app** (its own systemd scope). Before, Studio belonged to whatever started it, so when Linux closed that app, Studio died too.
 2. **`protect_studio`** (on by default) tells the guard to close other apps first and Studio only as a last resort. The flip side: when memory runs out, your browser or the Claude app is closed instead.
-3. **`restudio tune-system`** (one time, asks for your password) adds a low-priority swap file on disk *behind* zram. zram is still used first, and the disk only catches overflow, so swap rarely reaches 90% and the guard rarely needs to close anything. Undo with `restudio tune-system --undo`.
-4. **A warning before launch** when memory is tight, naming your browser or the Claude app if they're open.
-5. **After a kill, the next start says so**, so it's never a mystery.
+3. **Less video memory.** On laptops without a graphics card, "video memory" is ordinary RAM. Studio was told it had 1.5 GB and sized its texture caches to fill it. The potato profile now reports 512 MB (low: 768 MB), so Studio budgets for what you actually have. Change it with `vram_mb`.
+4. **Fix crashes** (a button in the app, or `restudio tune-system`; one time, asks for your password) adds a low-priority swap file on disk *behind* zram. zram is still used first, and the disk only catches overflow, so swap rarely reaches 90% and the guard rarely needs to close anything. Undo with `restudio tune-system --undo`.
+   It also turns on TCP MTU probing. Phone hotspots often drop full-size packets, which made Studio's requests (like joining Team Create) hang for 2 minutes at a time.
+5. **The home window says what's in the way**, for example "the Claude app is using 1.2 GB", before you press Launch.
+6. **After a kill, the next start says so**, so it's never a mystery.
 
 The biggest single win is still **closing the Claude desktop app (about 1 GB) and using Claude Code in a terminal**, which does the same MCP work.
 
@@ -112,6 +116,7 @@ profile = potato        # potato | low | normal
 # parallel_shaders = 0  # compile shaders on every core
 # priority = 1          # Studio gets 4x CPU and disk weight
 # protect_studio = 1    # memory emergency: close other apps before Studio
+# vram_mb = 512         # video memory Studio may use (potato 512, low 768, normal: all)
 # gamemode = 1          # use Feral GameMode when installed
 # home = 1              # app opens the home window first; 0 = straight into Studio
 ```

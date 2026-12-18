@@ -44,6 +44,7 @@ static const char *k_css =
     "dropdown button { background: #1a1626; color: #cfc6ea; border: 1px solid #2a2440; border-radius: 9px; box-shadow: none;"
     "  padding: 2px 8px; min-height: 0; font-size: 12px; }"
     "popover contents { background: #1a1626; color: #ece6ff; }"
+    ".fix { color: #ffd27a; border-color: #4a3d1e; }"
     "button.link, button.link label { color: #b48cff; }"
     "button.link:hover label { color: #d9ccff; }";
 
@@ -102,6 +103,14 @@ static void on_launch(GtkButton *b, gpointer data) {
     gtk_window_destroy(GTK_WINDOW(g_window)); // last window closed: the app exits
 }
 
+static void on_fix(GtkButton *b, gpointer data) {
+    const char *argv[] = {g_restudio, "tune-system", NULL};
+    g_spawn_async(NULL, (char **)argv, NULL, G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                  NULL, NULL, NULL, NULL);
+    gtk_button_set_label(b, "Finish in the terminal window, then reopen this app");
+    gtk_widget_set_sensitive(GTK_WIDGET(b), FALSE);
+}
+
 static void on_profile(GObject *dd, GParamSpec *ps, gpointer data) {
     static const char *names[] = {"potato", "low", "normal"};
     guint i = gtk_drop_down_get_selected(GTK_DROP_DOWN(dd));
@@ -136,7 +145,8 @@ static GtkWidget *build_home(void) {
     long free_mb = atol(info("mem_free_mb")) + atol(info("swap_free_mb"));
     char mem[64];
     snprintf(mem, sizeof mem, "● %.1f GB free", free_mb / 1024.0);
-    g_mem = chip(mem, free_mb < 1500 ? "bad" : free_mb < 2500 ? "warn" : "good");
+    // Loading a place peaks around 2.2 GB (RAM + swap).
+    g_mem = chip(mem, free_mb < 2300 ? "bad" : free_mb < 3000 ? "warn" : "good");
     gtk_box_append(GTK_BOX(chips), g_mem);
     gtk_box_append(GTK_BOX(box), chips);
 
@@ -149,14 +159,32 @@ static GtkWidget *build_home(void) {
     g_object_set_data(G_OBJECT(box), "launch", launch);
     gtk_box_append(GTK_BOX(box), launch);
 
-    const char *status = "Closes when Studio starts, so it uses no memory.";
-    if (!strcmp(info("studio_running"), "1")) status = "Studio is already open.";
-    else if (free_mb < 1500) status = "Memory is tight: close your browser or the Claude app first.";
-    g_status = label(status, free_mb < 1500 ? "warning" : "note");
+    // Say what will stop a place from loading, biggest problem first.
+    char status[200] = "Closes when Studio starts, so it uses no memory.";
+    long claude_mb = atol(info("claude_app_mb")), browser_mb = atol(info("browser_mb"));
+    int tight = free_mb < 2300;
+    if (!strcmp(info("studio_running"), "1")) snprintf(status, sizeof status, "Studio is already open.");
+    else if (tight && claude_mb > 400)
+        snprintf(status, sizeof status, "Low memory: the Claude app is using %.1f GB. Close it (or use ReClaude) so places can load.", claude_mb / 1024.0);
+    else if (tight && browser_mb > 300)
+        snprintf(status, sizeof status, "Low memory: your browser is using %.1f GB. Close it so places can load.", browser_mb / 1024.0);
+    else if (tight)
+        snprintf(status, sizeof status, "Low memory: close other apps so places can load.");
+    g_status = label(status, tight ? "warning" : "note");
     gtk_label_set_wrap(GTK_LABEL(g_status), TRUE);
     gtk_label_set_max_width_chars(GTK_LABEL(g_status), 40);
     gtk_label_set_justify(GTK_LABEL(g_status), GTK_JUSTIFY_CENTER);
     gtk_box_append(GTK_BOX(box), g_status);
+
+    // Without overflow swap, Linux closes Studio while big places load.
+    if (strcmp(info("overflow_swap"), "1")) {
+        GtkWidget *fix = gtk_button_new_with_label("Fix crashes (one time, asks for your password)");
+        gtk_widget_add_css_class(fix, "soft");
+        gtk_widget_add_css_class(fix, "fix");
+        gtk_widget_set_halign(fix, GTK_ALIGN_CENTER);
+        g_signal_connect(fix, "clicked", G_CALLBACK(on_fix), NULL);
+        gtk_box_append(GTK_BOX(box), fix);
+    }
 
     // Profile
     GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
